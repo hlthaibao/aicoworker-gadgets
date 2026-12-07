@@ -42,7 +42,7 @@ jobs:
       - name: Publish the image on the firmware-bin branch
         run: |
           set -e
-          mkdir pub && cp esp32/dou-llm-sticks3.bin pub/
+          mkdir pub && cp esp32/dou-llm-sticks3.bin pub/ && sudo cp esp32/build/dou-gadget.elf pub/ && sudo chmod a+r pub/dou-gadget.elf
           sha256sum pub/dou-llm-sticks3.bin | tee pub/dou-llm-sticks3.sha256
           cd pub
           git init -q -b firmware-bin
