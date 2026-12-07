@@ -1,0 +1,41 @@
+# Builds the LLM Direct firmware for the M5Stack StickS3 (Dou calls the LLM API itself,
+# Telegram bot, Dou-Setup hotspot). One merged image: flash it at offset 0x0.
+name: firmware-llm
+
+on:
+  push:
+    branches: [llm-direct]
+    paths: ['esp32/**', '.github/workflows/firmware-llm.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android && df -h /
+      - name: Build
+        uses: espressif/esp-idf-ci-action@9d38657f3d789ca759b2b37aaf5ceffbc42c4f0d # v1
+        with:
+          esp_idf_version: v6.0.3
+          target: esp32s3
+          path: esp32
+          command: |
+            set -e
+            . "$IDF_PATH/export.sh" > /dev/null
+            [ -f dev_signing_key.pem ] || espsecure generate-signing-key --version 2 --scheme rsa3072 dev_signing_key.pem
+            idf.py -B build -DIDF_TARGET=esp32s3 -DSDKCONFIG=build/sdkconfig -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;devices/sdkconfig.dou;devices/sdkconfig.dou-m5stack-sticks3;devices/sdkconfig.aicw;devices/sdkconfig.aicw-llm" build
+            cd build
+            python -m esptool --chip esp32s3 merge-bin -o ../dou-llm-sticks3.bin @flash_args
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dou-llm-sticks3
+          path: esp32/dou-llm-sticks3.bin
+          retention-days: 30
