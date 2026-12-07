@@ -143,7 +143,8 @@ const char *llm_cfg_get_str(const llm_cfg_t *c, const char *field)
 {
     size_t cap;
     int *iv;
-    return field_buf((llm_cfg_t *)c, field, &cap, &iv);
+    const char *s = field_buf((llm_cfg_t *)c, field, &cap, &iv);
+    return s ? s : "";   /* numeric or unknown field: never NULL */
 }
 
 bool llm_cfg_set(const char *field, const char *value)

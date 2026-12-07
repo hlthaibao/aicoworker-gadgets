@@ -212,9 +212,17 @@ static char *read_body(httpd_req_t *req)
     return b;
 }
 
+/* Secret fields: API keys and the bot token. Exact names, not a substring
+ * match: "max_tokens" is a number and was once mistaken for a secret. */
+static bool is_secret(const char *f)
+{
+    size_t n = strlen(f);
+    return (n >= 3 && !strcmp(f + n - 3, "key")) || !strcmp(f, "tg_token");
+}
+
 static void mask(const char *key, char *out, size_t cap)
 {
-    size_t n = strlen(key);
+    size_t n = key ? strlen(key) : 0;
     if (!n) out[0] = '\0';
     else if (n <= 8) snprintf(out, cap, "••••");
     else snprintf(out, cap, "%.4s…%s", key, key + n - 4);
@@ -235,7 +243,7 @@ static esp_err_t h_get_config(httpd_req_t *req)
     cJSON *o = cJSON_CreateObject();
     for (int i = 0; LLM_FIELDS[i]; i++) {
         const char *f = LLM_FIELDS[i];
-        if (strstr(f, "key") || strstr(f, "token")) {
+        if (is_secret(f)) {
             char m[24];
             mask(llm_cfg_get_str(c, f), m, sizeof(m));
             cJSON_AddStringToObject(o, f, m);
@@ -246,7 +254,8 @@ static esp_err_t h_get_config(httpd_req_t *req)
         } else if (!strcmp(f, "history")) {
             cJSON_AddNumberToObject(o, f, c->history);
         } else {
-            cJSON_AddStringToObject(o, f, llm_cfg_get_str(c, f));
+            const char *v = llm_cfg_get_str(c, f);
+            cJSON_AddStringToObject(o, f, v ? v : "");
         }
     }
     char host[DOU_HOST_MAX + 1];
@@ -297,7 +306,7 @@ static esp_err_t h_set_config(httpd_req_t *req)
             s = num;
         }
         if (!s) continue;
-        if ((strstr(LLM_FIELDS[i], "key") || strstr(LLM_FIELDS[i], "token")) && !s[0]) continue;   /* empty = keep */
+        if (is_secret(LLM_FIELDS[i]) && !s[0]) continue;   /* empty secret box = keep the old one */
         if (!llm_cfg_set(LLM_FIELDS[i], s)) {
             ok = false;
             cJSON_AddStringToObject(o, "error", LLM_FIELDS[i]);
