@@ -567,6 +567,347 @@ esp_err_t llm_chat(const char *user, char *out, size_t cap, char *err, size_t er
     return ret;
 }
 
+/* ---------------------------------------------------------------- Gemini */
+/* Gemini's OpenAI-compatible endpoint has chat (with audio input) but no
+ * /audio/transcriptions or /audio/speech. So with a Gemini key:
+ *   STT = a chat completion whose user message is the WAV (input_audio part),
+ *   TTS = the native Interactions API (gemini-*-tts), raw PCM at 16 kHz. */
+
+static void wav_header(uint8_t *h, uint32_t data_bytes);
+static void clean_reply(char *s);
+typedef struct rs rs_t;
+static void rs_push(rs_t *r, const int16_t *in, size_t n);
+static void rs_flush(rs_t *r);
+struct rs {
+    llm_pcm_sink_t sink;
+    void *ctx;
+    float step, t;      /* resampler: input samples per output sample, phase */
+    int16_t prev;
+    int16_t obuf[512];
+    size_t on;
+    bool aborted;
+};
+
+static bool is_gemini(const char *base, const char *model)
+{
+    return (base && strstr(base, "generativelanguage.googleapis.com")) || (model && !strncmp(model, "gemini", 6));
+}
+
+static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/* Encodes n bytes (n % 3 == 0 except for the last call); returns chars written. */
+static size_t b64_enc(const uint8_t *in, size_t n, char *out)
+{
+    size_t o = 0, i = 0;
+    for (; i + 2 < n; i += 3) {
+        uint32_t v = (in[i] << 16) | (in[i + 1] << 8) | in[i + 2];
+        out[o++] = B64[v >> 18];
+        out[o++] = B64[(v >> 12) & 63];
+        out[o++] = B64[(v >> 6) & 63];
+        out[o++] = B64[v & 63];
+    }
+    if (i < n) {
+        uint32_t v = in[i] << 16;
+        if (i + 1 < n) v |= in[i + 1] << 8;
+        out[o++] = B64[v >> 18];
+        out[o++] = B64[(v >> 12) & 63];
+        out[o++] = i + 1 < n ? B64[(v >> 6) & 63] : '=';
+        out[o++] = '=';
+    }
+    return o;
+}
+
+static int b64_val(char c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+}
+
+/* Decodes in place-safe into out; returns bytes. */
+static size_t b64_dec(const char *in, size_t n, uint8_t *out)
+{
+    uint32_t v = 0;
+    int bits = 0;
+    size_t o = 0;
+    for (size_t i = 0; i < n; i++) {
+        int d = b64_val(in[i]);
+        if (d < 0) continue;
+        v = (v << 6) | d;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[o++] = (v >> bits) & 0xFF;
+        }
+    }
+    return o;
+}
+
+/* "https://generativelanguage.googleapis.com/v1beta/openai" -> ".../v1beta/interactions" */
+static void gemini_native_url(const char *base, const char *path, char *out, size_t cap)
+{
+    const char *v = strstr(base, "/v1beta");
+    if (!v) v = strstr(base, "/v1");
+    if (v) {
+        size_t n = (size_t)(v - base);
+        snprintf(out, cap, "%.*s/v1beta%s", (int)n, base, path);
+    } else {
+        snprintf(out, cap, "https://generativelanguage.googleapis.com/v1beta%s", path);
+    }
+}
+
+static esp_err_t gemini_stt(const llm_cfg_t *c, const char *base, const char *key, const int16_t *pcm,
+                            size_t frames, char *out, size_t cap, char *err, size_t errcap)
+{
+    /* The STT model: a Gemini model if one is set, else the chat model. */
+    const char *model = !strncmp(c->stt_model, "gemini", 6) ? c->stt_model : c->model;
+    char url[LLM_URL_MAX + 32];
+    make_url(base, "/chat/completions", url, sizeof(url));
+    char *head = malloc(768);
+    char *b64 = heap_caps_malloc(4100, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    esp_err_t ret = ESP_FAIL;
+    if (!head || !b64) {
+        snprintf(err, errcap, "Hết bộ nhớ");
+        free(head);
+        free(b64);
+        return ESP_ERR_NO_MEM;
+    }
+    const char *lang = c->lang[0] ? c->lang : "tự nhận biết";
+    int hl = snprintf(head, 768,
+                      "{\"model\":\"%s\",\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":["
+                      "{\"type\":\"text\",\"text\":\"Chép lại nguyên văn lời nói trong đoạn âm thanh (ngôn ngữ: %s). "
+                      "Chỉ trả về đúng văn bản đã nói, không giải thích, không thêm dấu ngoặc. "
+                      "Nếu không có lời nói rõ ràng, trả về chuỗi rỗng.\"},"
+                      "{\"type\":\"input_audio\",\"input_audio\":{\"format\":\"wav\",\"data\":\"",
+                      model, lang);
+    static const char tail[] = "\"}}]}]}";
+    uint32_t data_bytes = frames * 2;
+    size_t raw = 44 + data_bytes;
+    size_t b64len = (raw + 2) / 3 * 4;
+    int total = hl + b64len + sizeof(tail) - 1;
+
+    esp_http_client_handle_t h = http_post(url, "openai", key, "application/json", 60000);
+    if (!h) {
+        snprintf(err, errcap, "Hết bộ nhớ");
+        goto done;
+    }
+    ESP_LOGI(TAG, "stt (gemini) %s model=%s %.1fs", url, model, (double)frames / OUT_RATE);
+    bool ok = esp_http_client_open(h, total) == ESP_OK && http_write_all(h, head, hl);
+    /* WAV header + PCM as one byte stream, base64'd 3072 bytes at a time. */
+    uint8_t wav[44];
+    wav_header(wav, data_bytes);
+    uint8_t chunk[3072];
+    size_t pos = 0;   /* position in the WAV stream */
+    while (ok && pos < raw) {
+        size_t n = raw - pos < sizeof(chunk) ? raw - pos : sizeof(chunk);
+        for (size_t i = 0; i < n; i++) {
+            size_t at = pos + i;
+            chunk[i] = at < 44 ? wav[at] : ((const uint8_t *)pcm)[at - 44];
+        }
+        size_t e = b64_enc(chunk, n, b64);
+        ok = http_write_all(h, b64, e);
+        pos += n;
+    }
+    ok = ok && http_write_all(h, tail, sizeof(tail) - 1);
+    if (!ok) {
+        snprintf(err, errcap, "Không gửi được âm thanh");
+    } else {
+        esp_http_client_fetch_headers(h);
+        int status = esp_http_client_get_status_code(h);
+        char *resp = http_read_body(h, NULL);
+        if (status / 100 != 2) {
+            api_error(status, resp, err, errcap);
+            ESP_LOGW(TAG, "stt (gemini) -> %d %.300s", status, resp ? resp : "");
+        } else {
+            cJSON *o = resp ? cJSON_Parse(resp) : NULL;
+            cJSON *ch = cJSON_GetArrayItem(cJSON_GetObjectItem(o, "choices"), 0);
+            const char *text = cJSON_GetStringValue(cJSON_GetObjectItem(cJSON_GetObjectItem(ch, "message"), "content"));
+            if (text) {
+                strlcpy(out, text, cap);
+                clean_reply(out);
+                /* strip quotes the model may add anyway */
+                size_t n = strlen(out);
+                if (n >= 2 && out[0] == '"' && out[n - 1] == '"') {
+                    memmove(out, out + 1, n - 2);
+                    out[n - 2] = '\0';
+                }
+                ret = out[0] ? ESP_OK : ESP_ERR_NOT_FOUND;
+                if (!out[0]) snprintf(err, errcap, "Không nghe rõ");
+            } else {
+                snprintf(err, errcap, "STT trả về lạ");
+            }
+            cJSON_Delete(o);
+        }
+        free(resp);
+    }
+done:
+    if (h) {
+        esp_http_client_close(h);
+        esp_http_client_cleanup(h);
+    }
+    free(head);
+    free(b64);
+    return ret;
+}
+
+#define GEM_TTS_CAP (3 * 1024 * 1024)   /* base64 JSON of ~70 s of 16 kHz speech */
+
+/* Finds steps[].content[] (or outputs[]) with type "audio" and returns its base64 data. */
+static const char *gemini_audio_data(cJSON *o)
+{
+    const char *lists[] = { "steps", "outputs" };
+    for (int l = 0; l < 2; l++) {
+        cJSON *step;
+        cJSON_ArrayForEach(step, cJSON_GetObjectItem(o, lists[l])) {
+            cJSON *content = cJSON_GetObjectItem(step, "content");
+            cJSON *part;
+            if (!cJSON_IsArray(content)) content = NULL;
+            cJSON_ArrayForEach(part, content) {
+                const char *ty = cJSON_GetStringValue(cJSON_GetObjectItem(part, "type"));
+                const char *d = cJSON_GetStringValue(cJSON_GetObjectItem(part, "data"));
+                if (ty && !strcmp(ty, "audio") && d) return d;
+            }
+            const char *ty = cJSON_GetStringValue(cJSON_GetObjectItem(step, "type"));
+            const char *d = cJSON_GetStringValue(cJSON_GetObjectItem(step, "data"));
+            if (ty && !strcmp(ty, "audio") && d) return d;
+        }
+    }
+    return NULL;
+}
+
+static esp_err_t gemini_tts(const llm_cfg_t *c, const char *base, const char *key, const char *text, rs_t *r,
+                            char *err, size_t errcap)
+{
+    const char *model = !strncmp(c->tts_model, "gemini", 6) ? c->tts_model : "gemini-3.8-flash-tts";
+    const char *voice = c->tts_voice[0] && strcmp(c->tts_voice, "alloy") ? c->tts_voice : "Kore";
+    char url[LLM_URL_MAX + 32];
+    gemini_native_url(base, "/interactions", url, sizeof(url));
+    esp_err_t ret = ESP_FAIL;
+    char *resp = heap_caps_malloc(GEM_TTS_CAP + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!resp) {
+        snprintf(err, errcap, "Hết bộ nhớ (TTS)");
+        return ESP_ERR_NO_MEM;
+    }
+    for (int attempt = 0; attempt < 2 && ret != ESP_OK; attempt++) {
+        /* First ask for raw 16 kHz PCM; if refused, take the default (24 kHz WAV). */
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "model", model);
+        cJSON *in = cJSON_AddArrayToObject(o, "input");
+        cJSON *ui = cJSON_CreateObject();
+        cJSON_AddStringToObject(ui, "type", "user_input");
+        cJSON *content = cJSON_AddArrayToObject(ui, "content");
+        cJSON *t = cJSON_CreateObject();
+        cJSON_AddStringToObject(t, "type", "text");
+        cJSON_AddStringToObject(t, "text", text);
+        cJSON_AddItemToArray(content, t);
+        cJSON_AddItemToArray(in, ui);
+        cJSON *rf = cJSON_AddObjectToObject(o, "response_format");
+        cJSON_AddStringToObject(rf, "type", "audio");
+        if (attempt == 0) {
+            cJSON_AddStringToObject(rf, "mime_type", "audio/l16");
+            cJSON_AddNumberToObject(rf, "sample_rate", OUT_RATE);
+        }
+        cJSON *gc = cJSON_AddObjectToObject(o, "generation_config");
+        cJSON *sc = cJSON_AddArrayToObject(gc, "speech_config");
+        cJSON *v = cJSON_CreateObject();
+        cJSON_AddStringToObject(v, "voice", voice);
+        cJSON_AddItemToArray(sc, v);
+        char *body = cJSON_PrintUnformatted(o);
+        cJSON_Delete(o);
+        if (!body) break;
+
+        esp_http_client_handle_t h = http_post(url, "gemini", NULL, "application/json", 90000);
+        if (!h) {
+            free(body);
+            break;
+        }
+        esp_http_client_set_header(h, "x-goog-api-key", key);
+        size_t blen = strlen(body);
+        ESP_LOGI(TAG, "tts (gemini) %s model=%s voice=%s%s", url, model, voice, attempt ? " (wav)" : "");
+        int status = 0;
+        size_t len = 0;
+        if (esp_http_client_open(h, blen) == ESP_OK && http_write_all(h, body, blen)) {
+            esp_http_client_fetch_headers(h);
+            status = esp_http_client_get_status_code(h);
+            for (;;) {
+                int n = esp_http_client_read(h, resp + len, GEM_TTS_CAP - len);
+                if (n == -ESP_ERR_HTTP_EAGAIN) continue;
+                if (n <= 0) break;
+                len += n;
+                if (len >= GEM_TTS_CAP) break;
+            }
+        } else {
+            snprintf(err, errcap, "Không kết nối được Gemini TTS");
+        }
+        resp[len] = '\0';
+        esp_http_client_close(h);
+        esp_http_client_cleanup(h);
+        free(body);
+        if (!status) break;
+        if (status / 100 != 2) {
+            api_error(status, resp, err, errcap);
+            ESP_LOGW(TAG, "tts (gemini) -> %d %.300s", status, resp);
+            if (status == 400 && attempt == 0) continue;   /* maybe the format: retry with defaults */
+            break;
+        }
+        cJSON *j = cJSON_Parse(resp);
+        const char *data = j ? gemini_audio_data(j) : NULL;
+        if (!data) {
+            snprintf(err, errcap, "Gemini không trả âm thanh");
+            cJSON_Delete(j);
+            break;
+        }
+        /* Decode in slices straight into the resampler (multiple of 4 chars). */
+        size_t dl = strlen(data);
+        uint8_t pcmb[3072];
+        bool first = true;
+        r->step = 1.0f;
+        r->t = 0;
+        size_t samples = 0;
+        uint8_t odd = 0;
+        bool have_odd = false;
+        for (size_t i = 0; i < dl && !r->aborted; i += 4096) {
+            size_t n = dl - i < 4096 ? dl - i : 4096;
+            size_t b = b64_dec(data + i, n, pcmb);
+            uint8_t *p = pcmb;
+            if (first) {
+                first = false;
+                if (b >= 44 && !memcmp(p, "RIFF", 4)) {
+                    uint32_t rate;
+                    memcpy(&rate, p + 24, 4);
+                    if (rate >= 8000 && rate <= 48000) r->step = (float)rate / OUT_RATE;
+                    p += 44;
+                    b -= 44;
+                }
+            }
+            if (have_odd && b) {   /* glue a sample split across slices */
+                int16_t s16 = (int16_t)(odd | (p[0] << 8));
+                rs_push(r, &s16, 1);
+                p++;
+                b--;
+                have_odd = false;
+            }
+            rs_push(r, (const int16_t *)p, b / 2);
+            samples += b / 2;
+            if (b & 1) {
+                odd = p[b - 1];
+                have_odd = true;
+            }
+        }
+        cJSON_Delete(j);
+        rs_flush(r);
+        if (r->aborted) ret = ESP_ERR_INVALID_STATE;
+        else if (samples) ret = ESP_OK;
+        else snprintf(err, errcap, "Gemini TTS rỗng");
+        break;
+    }
+    free(resp);
+    return ret;
+}
+
 /* ------------------------------------------------------------------- STT */
 
 static void wav_header(uint8_t *h, uint32_t data_bytes)
@@ -610,6 +951,10 @@ esp_err_t llm_stt(const int16_t *pcm, size_t frames, char *out, size_t cap, char
     const char *key = c->stt_key[0] ? c->stt_key : c->key;
     if (!c->stt_url[0] && !strcmp(c->prov, "anthropic")) {
         snprintf(err, errcap, "Anthropic không có STT: đặt stt_url");
+        goto out;
+    }
+    if (is_gemini(base, c->stt_model)) {
+        ret = gemini_stt(c, base, key, pcm, frames, out, cap, err, errcap);
         goto out;
     }
     make_url(base, "/audio/transcriptions", url, LLM_URL_MAX + 32);
@@ -678,15 +1023,6 @@ out:
 
 /* ------------------------------------------------------------------- TTS */
 
-typedef struct {
-    llm_pcm_sink_t sink;
-    void *ctx;
-    float step, t;      /* resampler: input samples per output sample, phase */
-    int16_t prev;
-    int16_t obuf[512];
-    size_t on;
-    bool aborted;
-} rs_t;
 
 static void rs_flush(rs_t *r)
 {
@@ -800,6 +1136,12 @@ esp_err_t llm_tts(const char *text, llm_pcm_sink_t sink, void *ctx, char *err, s
     const char *key = c->tts_key[0] ? c->tts_key : c->key;
     if (!c->tts_url[0] && !strcmp(c->prov, "anthropic")) {
         snprintf(err, errcap, "Anthropic không có TTS: đặt tts_url");
+        goto out;
+    }
+    if (is_gemini(base, c->tts_model)) {
+        r->sink = sink;
+        r->ctx = ctx;
+        ret = gemini_tts(c, base, key, text, r, err, errcap);
         goto out;
     }
     make_url(base, "/audio/speech", url, LLM_URL_MAX + 32);

@@ -81,6 +81,21 @@ Lệnh gốc (gửi dòng bắt đầu bằng `>`): `>llm_<trường>=<giá tr�
 
 ## Ví dụ cấu hình
 
+**Chỉ một key Gemini** (chat + nghe + nói): chọn mẫu *Gemini (chat + nghe + nói)*,
+dán key từ Google AI Studio, bấm Lưu. Hoặc qua serial: `stick.py llm`, nhập URL
+`https://generativelanguage.googleapis.com/v1beta/openai` và model `gemini-3.8-flash`.
+
+Vì API kiểu OpenAI của Gemini không có `/audio/transcriptions` và `/audio/speech`,
+firmware tự đổi cách gọi khi thấy địa chỉ Gemini:
+- **Nghe:** gửi file WAV trong một lượt chat (`input_audio`), nhờ model chép lại lời nói.
+- **Nói:** gọi API gốc `/v1beta/interactions` với model `gemini-3.8-flash-tts`
+  (giọng mặc định `Kore`), xin PCM 16 kHz; nếu bị từ chối thì nhận WAV 24 kHz.
+
+```
+prov=openai  url=https://generativelanguage.googleapis.com/v1beta/openai  key=<gemini>
+model=gemini-3.8-flash  stt_model=gemini-3.8-flash  tts_model=gemini-3.8-flash-tts  tts_voice=Kore
+```
+
 **Chỉ một key OpenAI** (chat + nghe + nói): chọn mẫu *OpenAI*, dán key, xong.
 
 **DeepSeek để chat, Groq để nghe (STT miễn phí), không đọc:**

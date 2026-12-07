@@ -57,6 +57,8 @@ elif a[0] == "llm":
         model = input("Model [gpt-4o-mini]: ").strip() or "gpt-4o-mini"
         key = getpass.getpass("API key (an): ").strip()
         cmds = [f">llm_prov={prov}", f">llm_url={url}", f">llm_model={model}"]
+        if "generativelanguage" in url:   # Gemini: listen + speak with the same key
+            cmds += [f">llm_stt_model={model}", ">llm_tts_model=gemini-3.8-flash-tts", ">llm_tts_voice=Kore"]
         if key: cmds.append(f">llm_key={key}")
         cmds.append(">aicw_host=llm")
         r = talk(cmds, 8, ["@aicw_host"])
