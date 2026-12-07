@@ -75,6 +75,8 @@ Lệnh gốc (gửi dòng bắt đầu bằng `>`): `>llm_<trường>=<giá tr�
 | `tts_model` | `off` = chỉ hiện chữ, không đọc | `gpt-4o-mini-tts` |
 | `tts_voice` | | `alloy` |
 | `tts_rate` | Tần số PCM mà TTS trả về | `24000` |
+| `tts_fmt` | Định dạng xin TTS trả: `pcm`, `mp3`, `wav` (đều giải mã được) | `pcm` |
+| `tz` | Múi giờ POSIX, để Dou biết giờ hiện tại | `<+07>-7` (Việt Nam) |
 | `max_tokens`, `history` | Độ dài câu trả lời, số tin nhắn nhớ | `300`, `12` |
 
 ## Ví dụ cấu hình
@@ -100,8 +102,11 @@ tts_url=https://api.openai.com/v1  tts_key=<openai>
 **Ollama trên máy trong nhà:** `url=http://192.168.1.10:11434/v1`,
 `model=qwen2.5:3b`, không cần key (vẫn cần STT ở nơi khác cho giọng nói).
 
-TTS cần trả **PCM thô** (`response_format=pcm`) hoặc WAV; MP3 chưa hỗ trợ.
-OpenAI và các server tự host tương thích OpenAI (ví dụ Kokoro-FastAPI) đều làm được.
+TTS nhận **PCM, WAV hoặc MP3** (tự nhận dạng; MP3 giải mã bằng minimp3 có sẵn
+trong firmware), nên dùng được OpenAI và các server tương thích OpenAI.
+
+Dou biết **ngày giờ hiện tại**: thiết bị đồng bộ giờ qua NTP khi có Wi-Fi và
+thêm thời gian vào system prompt mỗi lượt.
 
 ## Các file đã thay đổi
 
@@ -120,6 +125,12 @@ OpenAI và các server tự host tương thích OpenAI (ví dụ Kokoro-FastAPI)
 
 - **Bảo mật:** trang web không có mật khẩu. Ai cùng mạng Wi-Fi cũng có thể chat
   và đổi cấu hình (nhưng không đọc được key). Đừng để thiết bị trên Wi-Fi công cộng.
+  Trang web khác (mở trên điện thoại) không thể ngầm gửi lệnh tới stick: mọi lệnh
+  ghi phải là JSON cùng nguồn, truy cập qua IP hoặc tên `.local`. Đổi Base URL
+  mà không nhập lại key thì key cũ bị xoá, nên key không thể bị chuyển hướng sang
+  máy chủ lạ.
+- API key lưu trong NVS dạng thường (không mã hoá); ai cầm được thiết bị và cáp USB
+  có thể đọc ra. Bật NVS encryption của ESP-IDF nếu cần.
 - **Độ trễ:** mỗi lượt nói gọi 3 API nối tiếp (STT → chat → TTS), thường 3–8 giây
   tuỳ nhà cung cấp. Dou hiện mặt "đang nghĩ" trong lúc chờ. Bấm nút lần nữa để ngắt.
 - Một lần giữ nút ghi tối đa 30 giây.

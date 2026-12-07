@@ -45,6 +45,8 @@ typedef struct {
     char tts_model[LLM_NAME_MAX];  /* "off" = no speech, captions only */
     char tts_voice[32];
     int tts_rate;                  /* sample rate of the returned PCM (OpenAI: 24000) */
+    char tts_fmt[8];               /* response_format asked for: pcm | mp3 | wav (all decoded) */
+    char tz[40];                   /* POSIX time zone for the clock in the prompt */
     int max_tokens;
     int history;                   /* messages kept (user + assistant) */
 } llm_cfg_t;
@@ -68,6 +70,11 @@ esp_err_t llm_chat(const char *user, char *out, size_t cap, char *err, size_t er
 esp_err_t llm_tts(const char *text, llm_pcm_sink_t sink, void *ctx, char *err, size_t errcap);
 bool llm_tts_enabled(void);
 void llm_history_clear(void);
+
+/* Starts SNTP (once) and applies the time zone; the time goes into the prompt. */
+void llm_time_start(void);
+/* Copies the shared history as a JSON array [{"user":bool,"text":"..."}]; caller frees. */
+char *llm_history_json(void);
 
 /* Device web page: config + chat. Safe to call repeatedly; starts once. */
 void llm_web_start(void);

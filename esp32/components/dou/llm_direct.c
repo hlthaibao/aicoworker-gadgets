@@ -16,12 +16,16 @@
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "esp_sntp.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "nvs.h"
 #include "sdkconfig.h"
 
 #include "llm_direct.h"
+#include "minimp3.h"
+#include <sys/time.h>
+#include <time.h>
 
 static const char *TAG = "llm";
 
@@ -35,8 +39,8 @@ static const char *TAG = "llm";
 const char *const LLM_FIELDS[] = {
     "prov", "url", "key", "model", "sys", "lang",
     "stt_url", "stt_key", "stt_model",
-    "tts_url", "tts_key", "tts_model", "tts_voice", "tts_rate",
-    "max_tokens", "history", NULL,
+    "tts_url", "tts_key", "tts_model", "tts_voice", "tts_rate", "tts_fmt",
+    "max_tokens", "history", "tz", NULL,
 };
 
 #define DEFAULT_SYS                                                                     \
@@ -73,6 +77,8 @@ static void set_defaults(llm_cfg_t *c)
     strlcpy(c->tts_model, "gpt-4o-mini-tts", sizeof(c->tts_model));
     strlcpy(c->tts_voice, "alloy", sizeof(c->tts_voice));
     c->tts_rate = 24000;
+    strlcpy(c->tts_fmt, "pcm", sizeof(c->tts_fmt));
+    strlcpy(c->tz, "<+07>-7", sizeof(c->tz));   /* Vietnam, POSIX TZ */
     c->max_tokens = 300;
     c->history = 12;
 }
@@ -88,7 +94,7 @@ static char *field_buf(llm_cfg_t *c, const char *f, size_t *cap, int **ival)
     }
     S(prov) S(url) S(key) S(model) S(sys) S(lang)
     S(stt_url) S(stt_key) S(stt_model)
-    S(tts_url) S(tts_key) S(tts_model) S(tts_voice)
+    S(tts_url) S(tts_key) S(tts_model) S(tts_voice) S(tts_fmt) S(tz)
 #undef S
     if (!strcmp(f, "tts_rate")) *ival = &c->tts_rate;
     else if (!strcmp(f, "max_tokens")) *ival = &c->max_tokens;
@@ -184,6 +190,43 @@ bool llm_tts_enabled(void)
     bool on = c->tts_model[0] && strcmp(c->tts_model, "off") != 0;
     free(c);
     return on;
+}
+
+/* ------------------------------------------------------------------ time */
+
+static bool s_sntp;
+
+void llm_time_start(void)
+{
+    llm_cfg_t *c = heap_caps_malloc(sizeof(*c), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (c) {
+        llm_cfg_load(c);
+        setenv("TZ", c->tz[0] ? c->tz : "UTC0", 1);
+        tzset();
+        free(c);
+    }
+    if (s_sntp) return;
+    s_sntp = true;
+    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "pool.ntp.org");
+    esp_sntp_setservername(1, "time.google.com");
+    esp_sntp_init();
+    ESP_LOGI(TAG, "SNTP started");
+}
+
+/* "Thứ Hai, 07/12/2026 15:20" or "" before the clock is set. */
+static void now_text(char *out, size_t cap)
+{
+    static const char *days[] = { "Chủ nhật", "Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy" };
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    if (tm.tm_year + 1900 < 2025) {
+        out[0] = '\0';
+        return;
+    }
+    snprintf(out, cap, "%s, %02d/%02d/%04d %02d:%02d", days[tm.tm_wday], tm.tm_mday, tm.tm_mon + 1,
+             tm.tm_year + 1900, tm.tm_hour, tm.tm_min);
 }
 
 /* ------------------------------------------------------------------ http */
@@ -337,6 +380,22 @@ void llm_history_clear(void)
     hist_unlock();
 }
 
+char *llm_history_json(void)
+{
+    hist_lock();
+    cJSON *a = cJSON_CreateArray();
+    for (int i = 0; i < s_nhist; i++) {
+        cJSON *m = cJSON_CreateObject();
+        cJSON_AddBoolToObject(m, "user", s_hist[i].user);
+        cJSON_AddStringToObject(m, "text", s_hist[i].text);
+        cJSON_AddItemToArray(a, m);
+    }
+    hist_unlock();
+    char *s = cJSON_PrintUnformatted(a);
+    cJSON_Delete(a);
+    return s;
+}
+
 static void hist_push(bool user, const char *text, int keep)
 {
     if (keep <= 0) return;
@@ -364,11 +423,42 @@ static void clean_reply(char *s)
         }
         memmove(t, e + 8, strlen(e + 8) + 1);
     }
+    /* Drop ```code``` blocks: nobody wants them read aloud. */
+    while ((t = strstr(s, "```")) != NULL) {
+        char *e = strstr(t + 3, "```");
+        if (!e) {
+            *t = '\0';
+            break;
+        }
+        memmove(t, e + 3, strlen(e + 3) + 1);
+    }
     char *w = s;
     bool space = true;
     for (char *r = s; *r; r++) {
+        unsigned char u = (unsigned char)*r;
+        /* Links: skip to the next space. */
+        if ((!strncmp(r, "http://", 7) || !strncmp(r, "https://", 8))) {
+            while (r[1] && r[1] != ' ' && r[1] != '\n') r++;
+            continue;
+        }
+        /* Emoji and pictographs (the screen font has none): 4-byte UTF-8, U+2600-27BF, U+FE0F. */
+        if (u >= 0xF0) {
+            r += (r[1] && r[2] && r[3]) ? 3 : 0;
+            continue;
+        }
+        if (u == 0xE2 && ((unsigned char)r[1] == 0x98 || (unsigned char)r[1] == 0x99 ||
+                          (unsigned char)r[1] == 0x9A || (unsigned char)r[1] == 0x9B ||
+                          (unsigned char)r[1] == 0x9C || (unsigned char)r[1] == 0x9D ||
+                          (unsigned char)r[1] == 0x9E) && r[2]) {
+            r += 2;
+            continue;
+        }
+        if (u == 0xEF && (unsigned char)r[1] == 0xB8 && (unsigned char)r[2] == 0x8F) {
+            r += 2;
+            continue;
+        }
         char ch = *r;
-        if (ch == '*' || ch == '#' || ch == '`' || ch == '_') continue;
+        if (ch == '*' || ch == '#' || ch == '`' || ch == '_' || ch == '>' || ch == '|') continue;
         if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
         if (ch == ' ' && space) continue;
         space = ch == ' ';
@@ -405,14 +495,24 @@ esp_err_t llm_chat(const char *user, char *out, size_t cap, char *err, size_t er
     cJSON_AddStringToObject(root, "model", c->model);
     cJSON_AddNumberToObject(root, "max_tokens", c->max_tokens);
     cJSON *msgs = cJSON_AddArrayToObject(root, "messages");
-    if (anth) {
-        if (c->sys[0]) cJSON_AddStringToObject(root, "system", c->sys);
-    } else if (c->sys[0]) {
-        cJSON *m = cJSON_CreateObject();
-        cJSON_AddStringToObject(m, "role", "system");
-        cJSON_AddStringToObject(m, "content", c->sys);
-        cJSON_AddItemToArray(msgs, m);
+    char when[48];
+    now_text(when, sizeof(when));
+    char *sys = malloc(LLM_SYS_MAX + 96);
+    if (sys) {
+        if (when[0]) snprintf(sys, LLM_SYS_MAX + 96, "%s\nThời gian hiện tại: %s.", c->sys, when);
+        else strlcpy(sys, c->sys, LLM_SYS_MAX + 96);
     }
+    if (sys && sys[0]) {
+        if (anth) {
+            cJSON_AddStringToObject(root, "system", sys);
+        } else {
+            cJSON *m = cJSON_CreateObject();
+            cJSON_AddStringToObject(m, "role", "system");
+            cJSON_AddStringToObject(m, "content", sys);
+            cJSON_AddItemToArray(msgs, m);
+        }
+    }
+    free(sys);
     /* Anthropic wants the first message from the user. */
     int first = 0;
     if (anth) while (first < s_nhist && !s_hist[first].user) first++;
@@ -613,6 +713,69 @@ static void rs_push(rs_t *r, const int16_t *in, size_t n)
     }
 }
 
+/* MP3 replies (OpenAI's default, ElevenLabs, most cloud TTS): decoded with minimp3,
+ * which the firmware already carries. Bytes are buffered until whole frames. */
+#define MP3_BUF (16 * 1024)
+typedef struct {
+    mp3dec_t dec;
+    int16_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
+    int16_t mono[MINIMP3_MAX_SAMPLES_PER_FRAME / 2];
+    uint8_t buf[MP3_BUF];
+    size_t len;
+    int hz;
+} mp3_t;
+
+static mp3_t *mp3_new(void)
+{
+    mp3_t *m = heap_caps_calloc(1, sizeof(mp3_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (m) mp3dec_init(&m->dec);
+    return m;
+}
+
+/* Feeds bytes (NULL = end of stream), decodes what it can; returns samples out at the source rate. */
+static size_t mp3_feed(mp3_t *m, rs_t *r, const uint8_t *data, size_t n)
+{
+    size_t made = 0;
+    bool end = data == NULL;
+    while (n || end) {
+        size_t take = MP3_BUF - m->len < n ? MP3_BUF - m->len : n;
+        if (take) {
+            memcpy(m->buf + m->len, data, take);
+            m->len += take;
+            data += take;
+            n -= take;
+        }
+        size_t off = 0;
+        /* minimp3 wants to see the next frame header, so keep a tail unless the stream ended */
+        while (m->len - off > (end ? 0 : 2048) && !r->aborted) {
+            mp3dec_frame_info_t info;
+            int samples = mp3dec_decode_frame(&m->dec, m->buf + off, m->len - off, m->pcm, &info);
+            if (!info.frame_bytes) {
+                if (end) off = m->len;
+                break;
+            }
+            off += info.frame_bytes;
+            if (samples <= 0) continue;
+            if (info.hz && info.hz != m->hz) {
+                m->hz = info.hz;
+                r->step = (float)info.hz / OUT_RATE;
+            }
+            const int16_t *mono = m->pcm;
+            if (info.channels == 2) {
+                for (int i = 0; i < samples; i++) m->mono[i] = (int16_t)(((int)m->pcm[2 * i] + m->pcm[2 * i + 1]) / 2);
+                mono = m->mono;
+            }
+            rs_push(r, mono, samples);
+            made += samples;
+        }
+        memmove(m->buf, m->buf + off, m->len - off);
+        m->len -= off;
+        if (end) break;
+        if (!take && n && !off) m->len = 0;   /* a full buffer with no frame in it: junk, drop it */
+    }
+    return made;
+}
+
 esp_err_t llm_tts(const char *text, llm_pcm_sink_t sink, void *ctx, char *err, size_t errcap)
 {
     err[0] = '\0';
@@ -623,6 +786,7 @@ esp_err_t llm_tts(const char *text, llm_pcm_sink_t sink, void *ctx, char *err, s
     esp_err_t ret = ESP_FAIL;
     esp_http_client_handle_t h = NULL;
     char *body = NULL;
+    mp3_t *mp3 = NULL;
     if (!c || !url || !buf || !r) {
         snprintf(err, errcap, "Hết bộ nhớ");
         goto out;
@@ -644,7 +808,7 @@ esp_err_t llm_tts(const char *text, llm_pcm_sink_t sink, void *ctx, char *err, s
     cJSON_AddStringToObject(o, "model", c->tts_model);
     cJSON_AddStringToObject(o, "input", text);
     cJSON_AddStringToObject(o, "voice", c->tts_voice);
-    cJSON_AddStringToObject(o, "response_format", "pcm");
+    cJSON_AddStringToObject(o, "response_format", c->tts_fmt[0] ? c->tts_fmt : "pcm");
     body = cJSON_PrintUnformatted(o);
     cJSON_Delete(o);
     if (!body) goto out;
@@ -688,11 +852,20 @@ esp_err_t llm_tts(const char *text, llm_pcm_sink_t sink, void *ctx, char *err, s
                 p += 44;
                 len -= 44;
             } else if (len >= 3 && (!memcmp(p, "ID3", 3) || (p[0] == 0xFF && (p[1] & 0xE0) == 0xE0))) {
-                snprintf(err, errcap, "TTS trả MP3, cần pcm");
-                goto out;
+                mp3 = mp3_new();
+                if (!mp3) {
+                    snprintf(err, errcap, "Hết bộ nhớ (MP3)");
+                    goto out;
+                }
             }
             r->step = (float)in_rate / OUT_RATE;
             r->t = 0;
+        }
+        if (mp3) {
+            total += mp3_feed(mp3, r, p, len);
+            carry = 0;
+            if (r->aborted) break;
+            continue;
         }
         size_t samples = len / 2;
         rs_push(r, (const int16_t *)p, samples);
@@ -701,6 +874,7 @@ esp_err_t llm_tts(const char *text, llm_pcm_sink_t sink, void *ctx, char *err, s
         if (carry) buf[0] = p[len - 1];
         if (r->aborted) break;
     }
+    if (mp3) total += mp3_feed(mp3, r, NULL, 0);   /* the last frames */
     rs_flush(r);
     if (r->aborted) {
         ret = ESP_ERR_INVALID_STATE;
@@ -720,5 +894,6 @@ out:
     free(url);
     free(buf);
     free(r);
+    free(mp3);
     return ret;
 }

@@ -77,14 +77,16 @@ static const char PAGE[] =
 "<label>TTS model (\"off\" = chỉ chữ)</label><input id=tts_model placeholder='gpt-4o-mini-tts'>"
 "<div class=row><div><label>Giọng</label><input id=tts_voice placeholder=alloy></div>"
 "<div><label>Sample rate PCM</label><input id=tts_rate type=number placeholder=24000></div></div>"
+"<label>Định dạng TTS</label><select id=tts_fmt><option>pcm</option><option>mp3</option><option>wav</option></select>"
 "</details>"
 "<details><summary>Nâng cao</summary><div class=row>"
 "<div><label>Max tokens</label><input id=max_tokens type=number></div>"
 "<div><label>Số tin nhắn nhớ</label><input id=history type=number></div></div>"
+"<label>Múi giờ (POSIX)</label><input id=tz placeholder='<+07>-7'>"
 "<label><input type=checkbox id=mode style='width:auto'> Dùng LLM Direct cho nút bấm (aicw_host=llm)</label></details>"
 "<div class=row style='margin-top:14px'><button class=p onclick=save()>Lưu</button><button onclick=test()>Thử</button></div>"
 "<div id=st></div></section></main><script>"
-"const F=['prov','url','model','sys','lang','stt_url','stt_model','tts_url','tts_model','tts_voice','tts_rate','max_tokens','history'];"
+"const F=['prov','url','model','sys','lang','stt_url','stt_model','tts_url','tts_model','tts_voice','tts_rate','tts_fmt','max_tokens','history','tz'];"
 "const K=['key','stt_key','tts_key'];"
 "const P={"
 "'OpenAI':['openai','https://api.openai.com/v1','gpt-4o-mini'],"
@@ -95,7 +97,7 @@ static const char PAGE[] =
 "'OpenRouter':['openai','https://openrouter.ai/api/v1','openai/gpt-4o-mini'],"
 "'Anthropic (Claude)':['anthropic','https://api.anthropic.com/v1','claude-haiku-4-5'],"
 "'Ollama (LAN)':['openai','http://192.168.1.10:11434/v1','qwen2.5:3b']};"
-"const $=i=>document.getElementById(i);"
+"const $=i=>document.getElementById(i);const H={'Content-Type':'application/json'};"
 "for(const n in P){const o=document.createElement('option');o.textContent=n;$('preset').append(o)}"
 "function tab(i){document.querySelectorAll('section').forEach((s,j)=>s.classList.toggle('on',i==j));"
 "document.querySelectorAll('nav button').forEach((b,j)=>b.classList.toggle('p',i==j))}"
@@ -107,16 +109,17 @@ static const char PAGE[] =
 "$('info').textContent=(c.mode=='llm'?'Nút bấm → LLM':'Nút bấm → bridge '+(c.mode||'?'))+' · '+c.model}"
 "async function save(){const b={};F.forEach(f=>b[f]=$(f).value);K.forEach(k=>{if($(k).value)b[k]=$(k).value});"
 "b.mode=$('mode').checked?'llm':'';$('st').textContent='Đang lưu…';"
-"const r=await fetch('/api/config',{method:'POST',body:JSON.stringify(b)});const j=await r.json();"
-"$('st').textContent=j.ok?'Đã lưu ✓':'Lỗi: '+(j.error||'');K.forEach(k=>$(k).value='');load()}"
+"const r=await fetch('/api/config',{method:'POST',headers:H,body:JSON.stringify(b)});const j=await r.json();"
+"$('st').textContent=(j.ok?'Đã lưu ✓':'Lỗi: '+(j.error||''))+(j.warning?' · '+j.warning:'');K.forEach(k=>$(k).value='');load()}"
 "async function test(){await save();$('st').textContent='Đang hỏi thử…';"
 "const j=await ask('Chào Dou! Trả lời đúng một câu ngắn.');$('st').textContent=j.reply?'OK: '+j.reply:'Lỗi: '+j.error}"
 "function add(t,c){const d=document.createElement('div');d.className='m '+c;d.textContent=t;$('log').append(d);$('log').scrollTop=1e9;return d}"
-"async function ask(t){try{const r=await fetch('/api/chat',{method:'POST',body:JSON.stringify({text:t})});return await r.json()}"
+"async function ask(t){try{const r=await fetch('/api/chat',{method:'POST',headers:H,body:JSON.stringify({text:t})});return await r.json()}"
 "catch(e){return{error:''+e}}}"
 "async function send(){const t=$('q').value.trim();if(!t)return;$('q').value='';add(t,'u');const w=add('…','a');"
 "const j=await ask(t);if(j.reply)w.textContent=j.reply;else{w.remove();add(j.error||'lỗi','e')}}"
-"async function reset(){await fetch('/api/reset',{method:'POST'});$('log').innerHTML=''}"
+"async function reset(){await fetch('/api/reset',{method:'POST',headers:H,body:'{}'});$('log').innerHTML=''}"
+"fetch('/api/history').then(r=>r.json()).then(h=>h.forEach(m=>add(m.text,m.user?'u':'a')));"
 "load().then(()=>{fetch('/api/config').then(r=>r.json()).then(c=>{if(!c.key&&c.url.indexOf('://192.')<0)tab(1)})});"
 "</script></body></html>";
 
@@ -131,8 +134,43 @@ static esp_err_t send_json(httpd_req_t *req, cJSON *o)
     return e;
 }
 
+/* Only same-page requests: a POST from another site must use a JSON content type
+ * (which forces a CORS preflight this server never answers) or it is refused.
+ * Without this, any web page opened on the same Wi-Fi could rewrite the base URL
+ * and have the gadget send the API key to someone else's server. */
+/* The page must be reached by the gadget's IP or a .local name, never through
+ * some other domain pointed at it (DNS rebinding). */
+static bool host_ok(httpd_req_t *req)
+{
+    char host[64] = "";
+    if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK) return true;
+    char *colon = strchr(host, ':');
+    if (colon) *colon = '\0';
+    size_t n = strlen(host);
+    if (n > 6 && !strcmp(host + n - 6, ".local")) return true;
+    for (size_t i = 0; i < n; i++) {
+        if (!((host[i] >= '0' && host[i] <= '9') || host[i] == '.')) return false;
+    }
+    return n > 0;
+}
+
+static bool same_origin(httpd_req_t *req)
+{
+    char ct[48] = "", origin[80] = "", host[64] = "";
+    if (!host_ok(req)) return false;
+    httpd_req_get_hdr_value_str(req, "Content-Type", ct, sizeof(ct));
+    if (strncmp(ct, "application/json", 16) != 0) return false;
+    if (httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) == ESP_OK && origin[0]) {
+        httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host));
+        const char *o = strstr(origin, "://");
+        if (!o || strcmp(o + 3, host) != 0) return false;
+    }
+    return true;
+}
+
 static char *read_body(httpd_req_t *req)
 {
+    if (!same_origin(req)) return NULL;
     if (req->content_len > BODY_MAX) return NULL;
     char *b = heap_caps_malloc(req->content_len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!b) return NULL;
@@ -166,6 +204,7 @@ static esp_err_t h_page(httpd_req_t *req)
 
 static esp_err_t h_get_config(httpd_req_t *req)
 {
+    if (!host_ok(req)) return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "forbidden");
     llm_cfg_t *c = heap_caps_malloc(sizeof(*c), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!c) return httpd_resp_send_500(req);
     llm_cfg_load(c);
@@ -202,10 +241,27 @@ static esp_err_t h_set_config(httpd_req_t *req)
     cJSON *o = cJSON_CreateObject();
     if (!in) {
         cJSON_AddBoolToObject(o, "ok", false);
-        cJSON_AddStringToObject(o, "error", "bad json");
+        cJSON_AddStringToObject(o, "error", "bad request");
         return send_json(req, o);
     }
     bool ok = true;
+    /* A key only ever goes to the URL it was entered with: changing a base URL
+     * without typing the key again clears that key. */
+    {
+        llm_cfg_t *c = heap_caps_malloc(sizeof(*c), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        static const char *pairs[][2] = { { "url", "key" }, { "stt_url", "stt_key" }, { "tts_url", "tts_key" } };
+        if (c) llm_cfg_load(c);
+        for (int i = 0; c && i < 3; i++) {
+            const char *nu = cJSON_GetStringValue(cJSON_GetObjectItem(in, pairs[i][0]));
+            const char *nk = cJSON_GetStringValue(cJSON_GetObjectItem(in, pairs[i][1]));
+            if (nu && strcmp(nu, llm_cfg_get_str(c, pairs[i][0])) != 0 && !(nk && nk[0]) &&
+                llm_cfg_get_str(c, pairs[i][1])[0]) {
+                llm_cfg_set(pairs[i][1], "");
+                cJSON_AddStringToObject(o, "warning", "Đổi URL nên key cũ đã bị xoá, hãy nhập lại key");
+            }
+        }
+        free(c);
+    }
     for (int i = 0; LLM_FIELDS[i]; i++) {
         cJSON *v = cJSON_GetObjectItem(in, LLM_FIELDS[i]);
         char num[16];
@@ -287,8 +343,20 @@ static esp_err_t h_chat(httpd_req_t *req)
     return send_json(req, o);
 }
 
+static esp_err_t h_history(httpd_req_t *req)
+{
+    if (!host_ok(req)) return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "forbidden");
+    char *s = llm_history_json();
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t e = httpd_resp_sendstr(req, s ? s : "[]");
+    free(s);
+    return e;
+}
+
 static esp_err_t h_reset(httpd_req_t *req)
 {
+    if (!same_origin(req)) return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "forbidden");
     llm_history_clear();
     cJSON *o = cJSON_CreateObject();
     cJSON_AddBoolToObject(o, "ok", true);
@@ -308,6 +376,7 @@ static void find_ip(void)
 
 void llm_web_start(void)
 {
+    llm_time_start();   /* clock for the prompt; cheap after the first call */
     if (s_srv) {
         find_ip();   /* the address can change after a Wi-Fi switch */
         return;
@@ -339,6 +408,7 @@ void llm_web_start(void)
         { .uri = "/api/config", .method = HTTP_POST, .handler = h_set_config },
         { .uri = "/api/chat", .method = HTTP_POST, .handler = h_chat },
         { .uri = "/api/reset", .method = HTTP_POST, .handler = h_reset },
+        { .uri = "/api/history", .method = HTTP_GET, .handler = h_history },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) httpd_register_uri_handler(s_srv, &uris[i]);
     find_ip();
