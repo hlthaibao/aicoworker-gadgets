@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -39,3 +39,14 @@ jobs:
           name: dou-llm-sticks3
           path: esp32/dou-llm-sticks3.bin
           retention-days: 30
+      - name: Publish the image on the firmware-bin branch
+        run: |
+          set -e
+          mkdir pub && cp esp32/dou-llm-sticks3.bin pub/
+          sha256sum pub/dou-llm-sticks3.bin | tee pub/dou-llm-sticks3.sha256
+          cd pub
+          git init -q -b firmware-bin
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add . && git commit -q -m "dou-llm-sticks3 from ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}" firmware-bin
