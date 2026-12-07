@@ -77,7 +77,11 @@ void dou_hatch_status(dou_hatch_status_t *out)
     if (!dou_hatch_configured()) {
         out->state = DOU_HATCH_NOT_SET;
 #if CONFIG_DOU_AICW_BRIDGE
+#if CONFIG_DOU_LLM_DIRECT
+        strlcpy(out->detail, "Set >aicw_host=llm", sizeof(out->detail));
+#else
         strlcpy(out->detail, "Set >aicw_host=ip:port", sizeof(out->detail));
+#endif
 #else
         strlcpy(out->detail, "Pair in the AICW app", sizeof(out->detail));
 #endif

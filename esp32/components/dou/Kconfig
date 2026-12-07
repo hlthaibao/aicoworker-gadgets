@@ -759,9 +759,37 @@ endif
             and speech (16 kHz PCM) back. The bridge address is the hatch host
             setting, set with >aicw_host=ip:port on the serial console.
     config DOU_AICW_DEFAULT_HOST
-        string "Default AICW bridge (ip:port or relay:<hostId>)"
+        string "Default AICW bridge (ip:port, relay:<hostId> or llm)"
         depends on DOU_AICW_BRIDGE
         default ""
+
+    config DOU_LLM_DIRECT
+        bool "LLM Direct: call an LLM API from the gadget (no PC bridge)"
+        depends on DOU_AICW_BRIDGE
+        default n
+        help
+            With aicw_host = "llm", push-to-talk goes straight from the
+            gadget to an LLM API, ESP-Claw style: speech to text
+            (/audio/transcriptions), chat (OpenAI-compatible
+            /chat/completions or Anthropic /messages) and text to speech
+            (/audio/speech, raw PCM). The gadget also serves a web page at
+            http://<its-ip>/ to enter the API key and chat from a browser.
+            Settings can also be set over serial with >llm_<field>=<value>.
+
+if DOU_LLM_DIRECT
+    config DOU_LLM_DEFAULT_PROVIDER
+        string "Default API style (openai or anthropic)"
+        default "openai"
+    config DOU_LLM_DEFAULT_URL
+        string "Default base URL"
+        default "https://api.openai.com/v1"
+    config DOU_LLM_DEFAULT_MODEL
+        string "Default chat model"
+        default "gpt-4o-mini"
+    config DOU_LLM_DEFAULT_KEY
+        string "Default API key (baked into the firmware; leave empty to enter it on the web page)"
+        default ""
+endif
 
     config DOU_HATCH_COMPACT_BUFFERS
         bool "Smaller voice session buffers, for 2 MB of PSRAM"

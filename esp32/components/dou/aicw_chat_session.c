@@ -131,6 +131,7 @@ static void reset_reply(void)
 }
 
 #include "aicw_link.inc"
+#include "llm_session.inc"   /* aicw_host = "llm": straight to an LLM API */
 
 static bool send_json(cJSON *o)
 {
@@ -361,6 +362,9 @@ static void pump_mic(bool all)
 
 static void handle_cmd(cmd_t *c)
 {
+#if CONFIG_DOU_LLM_DIRECT
+    if (llm_handle_cmd(c)) return;
+#endif
     switch (c->type) {
     case CMD_BEGIN:
         if (s_turn && s_sock >= 0) send_simple("cancel", s_turn);
@@ -447,6 +451,9 @@ static void session_task(void *arg)
             handle_cmd(&c);
             while (xQueueReceive(s_cmds, &c, 0) == pdTRUE) handle_cmd(&c);
         }
+#if CONFIG_DOU_LLM_DIRECT
+        if (llm_tick()) continue;   /* LLM mode: no bridge link */
+#endif
         int64_t t = now_us();
         /* Stay connected in the background so the first press is quick. */
         if (s_sock < 0 && dou_hatch_configured() && dou_wifi_connected() && t >= s_next_try) {
@@ -486,6 +493,10 @@ static void session_task(void *arg)
 void dou_hatch_start(void)
 {
     if (s_cmds) return;
+#if CONFIG_DOU_LLM_DIRECT
+    llm_cfg_ready();   /* creates the config locks before other tasks race for them */
+    llm_refresh();
+#endif
     s_cmds = xQueueCreateWithCaps(16, sizeof(cmd_t), MALLOC_CAP_SPIRAM);
     s_events = xQueueCreateWithCaps(16, sizeof(ev_t), MALLOC_CAP_SPIRAM);
     s_in = xStreamBufferCreateWithCaps(IN_BYTES + 1, 1, MALLOC_CAP_SPIRAM);
@@ -502,7 +513,11 @@ void dou_hatch_start(void)
         ESP_LOGE(TAG, "start failed");
         return;
     }
+#if CONFIG_DOU_LLM_DIRECT
+    ESP_LOGI(TAG, "AICW voice session started (%s)", s_llm ? "LLM Direct" : "bridge");
+#else
     ESP_LOGI(TAG, "AICW voice session started");
+#endif
 }
 
 void dou_hatch_chat_connect(void) { post(CMD_CONNECT, 0); }

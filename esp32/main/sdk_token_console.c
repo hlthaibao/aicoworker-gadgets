@@ -17,6 +17,7 @@
 #include "sdk_token_console.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "driver/uart.h"
@@ -115,6 +116,9 @@ done:
 #include "dou_chat.h"
 #include "dou_settings.h"
 #include "dou_wifi.h"
+#if CONFIG_DOU_LLM_DIRECT
+#include "llm_direct.h"
+#endif
 
 // AICW Stick setup: >wifi=<ssid>\t<password> and >aicw_host=<ip:port>.
 static bool aicw_command(const char *line) {
@@ -143,6 +147,45 @@ static bool aicw_command(const char *line) {
         fflush(stdout);
         return true;
     }
+#if CONFIG_DOU_LLM_DIRECT
+    // LLM Direct: >llm_<field>=<value> (llm_key=sk-..., llm_model=gpt-4o-mini, ...),
+    // >llm_status, >llm_reset. >aicw_host=llm turns the push-to-talk button over to it.
+    if (!strcmp(line, "llm_status")) {
+        llm_cfg_t *c = malloc(sizeof(*c));
+        if (c) {
+            llm_cfg_load(c);
+            size_t kl = strlen(c->key);
+            printf("@llm_status {\"ready\":%s,\"prov\":\"%s\",\"url\":\"%s\",\"model\":\"%s\","
+                   "\"key\":\"%s\",\"stt\":\"%s\",\"tts\":\"%s\",\"web\":\"%s\"}\n",
+                   llm_cfg_ready() ? "true" : "false", c->prov, c->url, c->model,
+                   kl ? (kl > 8 ? c->key + kl - 4 : "set") : "", c->stt_model, c->tts_model, llm_web_url());
+            free(c);
+        }
+        fflush(stdout);
+        return true;
+    }
+    if (!strcmp(line, "llm_reset")) {
+        llm_history_clear();
+        printf("@llm_reset ok\n");
+        fflush(stdout);
+        return true;
+    }
+    if (!strncmp(line, "llm_", 4) && strchr(line, '=')) {
+        const char *eq = strchr(line, '=');
+        char field[24];
+        size_t fl = (size_t)(eq - line - 4);
+        bool ok = fl && fl < sizeof(field);
+        if (ok) {
+            memcpy(field, line + 4, fl);
+            field[fl] = '\0';
+            ok = llm_cfg_set(field, eq + 1);
+        }
+        if (ok) dou_hatch_config_changed();
+        printf("@llm %s\n", ok ? "ok" : "error invalid");
+        fflush(stdout);
+        return true;
+    }
+#endif
     if (!strcmp(line, "aicw_status")) {
         dou_hatch_status_t st;
         dou_hatch_status(&st);

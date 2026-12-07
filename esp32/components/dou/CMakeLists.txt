@@ -72,6 +72,9 @@ if(CONFIG_DOU_ENABLED)
     if(CONFIG_DOU_HATCH)
         if(CONFIG_DOU_AICW_BRIDGE)
             list(APPEND srcs "dou_chat.c" "dou_account_api.c" "aicw_chat_session.c" "aicw_tweetnacl.c" "dou_options_json.c")
+            if(CONFIG_DOU_LLM_DIRECT)
+                list(APPEND srcs "llm_direct.c" "llm_web.c")   # straight to an LLM API + web page
+            endif()
         else()
             list(APPEND srcs "dou_chat.c" "dou_account_api.c" "dou_chat_session.cpp" "dou_options_json.c")
         endif()
@@ -275,7 +278,7 @@ endif()
 
 set(dou_priv_requires
     esp_timer esp_driver_usb_serial_jtag esp_psram nvs_flash esp_pm esp_event esp_netif
-    bt esp-tls mbedtls esp_app_format esp_http_client network_proxy
+    bt esp-tls mbedtls esp_app_format esp_http_client esp_http_server network_proxy
     noise_core minimp3 dou_vstream tinyh264 libvpx_vp8 dou_mirror capabilities_registry
     esp_lcd esp_adc esp_driver_i2s esp_driver_ledc esp_driver_spi esp_driver_uart esp_wifi
     esp_driver_pcnt efuse

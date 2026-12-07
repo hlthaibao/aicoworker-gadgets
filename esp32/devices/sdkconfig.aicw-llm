@@ -1,0 +1,6 @@
+# AICW Gadgets + LLM Direct: Dou calls an LLM API itself (ESP-Claw style), no PC bridge.
+# Add after devices/sdkconfig.aicw. Enter the API key at http://<gadget-ip>/ or over serial.
+CONFIG_DOU_LLM_DIRECT=y
+CONFIG_DOU_AICW_DEFAULT_HOST="llm"
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+CONFIG_HTTPD_MAX_URI_LEN=512

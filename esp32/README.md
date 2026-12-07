@@ -49,6 +49,13 @@ The serial console commands are `wifi=<ssid><TAB><password>`,
 (each sent as a line starting with `>`). How the transport works is in
 [`../docs/RESEARCH.md`](../docs/RESEARCH.md).
 
+## LLM Direct (no PC bridge)
+
+`../scripts/build-sticks3.sh llm flash` builds a variant where Dou calls an LLM
+API itself (OpenAI-compatible or Anthropic, ESP-Claw style) and serves a web
+page at `http://<stick-ip>/` to enter the API key and chat. See
+[`../docs/LLM-DIRECT.md`](../docs/LLM-DIRECT.md).
+
 ## Upstream reference (cloud path)
 
 The sections below come from the upstream SDK, after the rename. They describe

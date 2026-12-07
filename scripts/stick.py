@@ -5,6 +5,10 @@
   stick.py wifi                   -> asks SSID + password (hidden), sends >wifi=, then status
   stick.py host relay:<hostId>    -> >aicw_host=
   stick.py log [seconds]          -> raw boot / runtime log
+  stick.py llm                    -> LLM Direct: asks URL, model, API key (hidden), turns it on
+  stick.py llm status             -> @llm_status (also prints the web page address)
+  stick.py llm set <field> <val>  -> >llm_<field>=<val>  (model, url, prov, stt_model, tts_model...)
+  stick.py chat <text>            -> one typed chat turn, prints Dou's reply
 """
 import getpass, glob, sys, time
 import serial
@@ -42,6 +46,25 @@ elif a[0] == "wifi":
     print("\n".join(lines(talk([">aicw_status"], 8, ["@aicw_status"]), ["@aicw"])) or "KHONG THAY @aicw_status")
 elif a[0] == "host":
     print("\n".join(lines(talk([">aicw_host=" + a[1]], 6, ["@aicw_host"]), ["@aicw"])) or "NO REPLY")
+elif a[0] == "llm":
+    if len(a) > 1 and a[1] == "status":
+        print("\n".join(lines(talk([">llm_status"], 6, ["@llm_status"]), ["@llm_status"])) or "NO REPLY")
+    elif len(a) > 3 and a[1] == "set":
+        print("\n".join(lines(talk([f">llm_{a[2]}={' '.join(a[3:])}"], 6, ["@llm "]), ["@llm"])) or "NO REPLY")
+    else:
+        url = input("Base URL [https://api.openai.com/v1]: ").strip() or "https://api.openai.com/v1"
+        prov = "anthropic" if "anthropic" in url else "openai"
+        model = input("Model [gpt-4o-mini]: ").strip() or "gpt-4o-mini"
+        key = getpass.getpass("API key (an): ").strip()
+        cmds = [f">llm_prov={prov}", f">llm_url={url}", f">llm_model={model}"]
+        if key: cmds.append(f">llm_key={key}")
+        cmds.append(">aicw_host=llm")
+        r = talk(cmds, 8, ["@aicw_host"])
+        print("\n".join(lines(r, ["@llm", "@aicw_host"])) or "NO REPLY")
+        print("\n".join(lines(talk([">llm_status"], 6, ["@llm_status"]), ["@llm_status"])))
+elif a[0] == "chat":
+    r = talk([">chat=" + " ".join(a[1:])], 60, ['"type":"done"'])
+    print("\n".join(lines(r, ["@chat"])) or "NO REPLY")
 elif a[0] == "log":
     secs = float(a[1]) if len(a) > 1 else 20
     s = serial.Serial(port(), 115200, timeout=0.3)

@@ -1,0 +1,349 @@
+/*
+ * LLM Direct web page, served by the gadget at http://<device-ip>/ :
+ * pick a provider, paste an API key and model, then chat with Dou from a
+ * phone or laptop on the same Wi-Fi (the ESP-Claw way). Keys are write-only:
+ * the page only ever sees a masked copy.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cJSON.h"
+#include "esp_heap_caps.h"
+#include "esp_http_server.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "sdkconfig.h"
+
+#include "dou_chat.h"
+#include "dou_settings.h"
+#include "llm_direct.h"
+
+static const char *TAG = "llm_web";
+static httpd_handle_t s_srv;
+static char s_url[40];
+
+#define BODY_MAX (8 * 1024)
+#define REPLY_MAX 4096
+
+static const char PAGE[] =
+"<!doctype html><html lang=vi><head><meta charset=utf-8>"
+"<meta name=viewport content='width=device-width,initial-scale=1'>"
+"<title>Dou · LLM</title><style>"
+":root{--bg:#0d0f14;--card:#171a22;--rim:#7cf3d0;--fg:#e8ecf3;--mut:#8a93a6;--acc:#ffb86b}"
+"*{box-sizing:border-box}body{margin:0;font:15px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--fg)}"
+"header{display:flex;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid #222838}"
+".dou{width:38px;height:38px;border-radius:50%;background:#1b1e27;box-shadow:0 0 0 3px var(--rim),0 0 14px var(--rim);"
+"display:grid;place-items:center;font-size:16px}"
+"h1{font-size:17px;margin:0}small{color:var(--mut)}main{max-width:760px;margin:auto;padding:14px}"
+"nav{display:flex;gap:6px;margin-bottom:12px}nav button{flex:1}"
+"section{background:var(--card);border-radius:14px;padding:16px;display:none}section.on{display:block}"
+"label{display:block;margin:10px 0 4px;color:var(--mut);font-size:13px}"
+"input,select,textarea{width:100%;padding:9px 10px;border-radius:9px;border:1px solid #2a3142;background:#0f1218;color:var(--fg);font:inherit}"
+"textarea{min-height:90px}button{padding:9px 14px;border-radius:9px;border:0;background:#262c3b;color:var(--fg);font:inherit;cursor:pointer}"
+"button.p{background:var(--rim);color:#062018;font-weight:600}.row{display:flex;gap:8px}.row>*{flex:1}"
+"details{margin-top:12px}summary{cursor:pointer;color:var(--acc)}"
+"#log{height:52vh;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding:4px}"
+".m{max-width:85%;padding:8px 12px;border-radius:12px;white-space:pre-wrap;word-wrap:break-word}"
+".u{align-self:flex-end;background:#2a3550}.a{align-self:flex-start;background:#1f2a26;border:1px solid #2c4a40}"
+".e{align-self:center;color:#ff8a8a;font-size:13px}#st{color:var(--mut);font-size:13px;margin-top:8px}"
+"</style></head><body>"
+"<header><div class=dou>@@</div><div><h1>Dou · LLM Direct</h1><small id=info>…</small></div></header><main>"
+"<nav><button class=p onclick=tab(0)>💬 Chat</button><button onclick=tab(1)>⚙️ API</button></nav>"
+"<section class=on id=t0><div id=log></div>"
+"<div class=row style='margin-top:10px'><input id=q placeholder='Nhắn cho Dou…' onkeydown=\"if(event.key=='Enter')send()\">"
+"<button class=p style='flex:0 0 auto' onclick=send()>Gửi</button></div>"
+"<div class=row style='margin-top:8px'><button onclick=reset()>Xoá lịch sử</button></div></section>"
+"<section id=t1>"
+"<label>Mẫu nhà cung cấp</label><select id=preset onchange=pre()><option value=''>— chọn để điền nhanh —</option></select>"
+"<label>Kiểu API</label><select id=prov><option value=openai>OpenAI-compatible</option><option value=anthropic>Anthropic</option></select>"
+"<label>Base URL</label><input id=url placeholder='https://api.openai.com/v1'>"
+"<label>API key <small id=keyhint></small></label><input id=key type=password placeholder='để trống = giữ key cũ' autocomplete=off>"
+"<label>Model</label><input id=model placeholder='gpt-4o-mini'>"
+"<label>System prompt (tính cách Dou)</label><textarea id=sys></textarea>"
+"<details><summary>Giọng nói (STT / TTS)</summary>"
+"<label>Ngôn ngữ STT</label><input id=lang placeholder=vi>"
+"<label>STT base URL (trống = như trên)</label><input id=stt_url placeholder='https://api.groq.com/openai/v1'>"
+"<label>STT key <small id=stt_keyhint></small></label><input id=stt_key type=password autocomplete=off>"
+"<label>STT model</label><input id=stt_model placeholder='whisper-1'>"
+"<label>TTS base URL (trống = như trên)</label><input id=tts_url>"
+"<label>TTS key <small id=tts_keyhint></small></label><input id=tts_key type=password autocomplete=off>"
+"<label>TTS model (\"off\" = chỉ chữ)</label><input id=tts_model placeholder='gpt-4o-mini-tts'>"
+"<div class=row><div><label>Giọng</label><input id=tts_voice placeholder=alloy></div>"
+"<div><label>Sample rate PCM</label><input id=tts_rate type=number placeholder=24000></div></div>"
+"</details>"
+"<details><summary>Nâng cao</summary><div class=row>"
+"<div><label>Max tokens</label><input id=max_tokens type=number></div>"
+"<div><label>Số tin nhắn nhớ</label><input id=history type=number></div></div>"
+"<label><input type=checkbox id=mode style='width:auto'> Dùng LLM Direct cho nút bấm (aicw_host=llm)</label></details>"
+"<div class=row style='margin-top:14px'><button class=p onclick=save()>Lưu</button><button onclick=test()>Thử</button></div>"
+"<div id=st></div></section></main><script>"
+"const F=['prov','url','model','sys','lang','stt_url','stt_model','tts_url','tts_model','tts_voice','tts_rate','max_tokens','history'];"
+"const K=['key','stt_key','tts_key'];"
+"const P={"
+"'OpenAI':['openai','https://api.openai.com/v1','gpt-4o-mini'],"
+"'DeepSeek':['openai','https://api.deepseek.com/v1','deepseek-chat'],"
+"'Qwen (DashScope)':['openai','https://dashscope-intl.aliyuncs.com/compatible-mode/v1','qwen-plus'],"
+"'Gemini':['openai','https://generativelanguage.googleapis.com/v1beta/openai','gemini-2.5-flash'],"
+"'Groq':['openai','https://api.groq.com/openai/v1','llama-3.3-70b-versatile'],"
+"'OpenRouter':['openai','https://openrouter.ai/api/v1','openai/gpt-4o-mini'],"
+"'Anthropic (Claude)':['anthropic','https://api.anthropic.com/v1','claude-haiku-4-5'],"
+"'Ollama (LAN)':['openai','http://192.168.1.10:11434/v1','qwen2.5:3b']};"
+"const $=i=>document.getElementById(i);"
+"for(const n in P){const o=document.createElement('option');o.textContent=n;$('preset').append(o)}"
+"function tab(i){document.querySelectorAll('section').forEach((s,j)=>s.classList.toggle('on',i==j));"
+"document.querySelectorAll('nav button').forEach((b,j)=>b.classList.toggle('p',i==j))}"
+"function pre(){const p=P[$('preset').value];if(!p)return;$('prov').value=p[0];$('url').value=p[1];$('model').value=p[2]}"
+"async function load(){const r=await fetch('/api/config');const c=await r.json();"
+"F.forEach(f=>{if(c[f]!==undefined)$(f).value=c[f]});"
+"K.forEach(k=>$(k+'hint').textContent=c[k]?'(đang có: '+c[k]+')':'(chưa có)');"
+"$('mode').checked=c.mode=='llm';"
+"$('info').textContent=(c.mode=='llm'?'Nút bấm → LLM':'Nút bấm → bridge '+(c.mode||'?'))+' · '+c.model}"
+"async function save(){const b={};F.forEach(f=>b[f]=$(f).value);K.forEach(k=>{if($(k).value)b[k]=$(k).value});"
+"b.mode=$('mode').checked?'llm':'';$('st').textContent='Đang lưu…';"
+"const r=await fetch('/api/config',{method:'POST',body:JSON.stringify(b)});const j=await r.json();"
+"$('st').textContent=j.ok?'Đã lưu ✓':'Lỗi: '+(j.error||'');K.forEach(k=>$(k).value='');load()}"
+"async function test(){await save();$('st').textContent='Đang hỏi thử…';"
+"const j=await ask('Chào Dou! Trả lời đúng một câu ngắn.');$('st').textContent=j.reply?'OK: '+j.reply:'Lỗi: '+j.error}"
+"function add(t,c){const d=document.createElement('div');d.className='m '+c;d.textContent=t;$('log').append(d);$('log').scrollTop=1e9;return d}"
+"async function ask(t){try{const r=await fetch('/api/chat',{method:'POST',body:JSON.stringify({text:t})});return await r.json()}"
+"catch(e){return{error:''+e}}}"
+"async function send(){const t=$('q').value.trim();if(!t)return;$('q').value='';add(t,'u');const w=add('…','a');"
+"const j=await ask(t);if(j.reply)w.textContent=j.reply;else{w.remove();add(j.error||'lỗi','e')}}"
+"async function reset(){await fetch('/api/reset',{method:'POST'});$('log').innerHTML=''}"
+"load().then(()=>{fetch('/api/config').then(r=>r.json()).then(c=>{if(!c.key&&c.url.indexOf('://192.')<0)tab(1)})});"
+"</script></body></html>";
+
+static esp_err_t send_json(httpd_req_t *req, cJSON *o)
+{
+    char *s = cJSON_PrintUnformatted(o);
+    cJSON_Delete(o);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t e = httpd_resp_sendstr(req, s ? s : "{}");
+    free(s);
+    return e;
+}
+
+static char *read_body(httpd_req_t *req)
+{
+    if (req->content_len > BODY_MAX) return NULL;
+    char *b = heap_caps_malloc(req->content_len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!b) return NULL;
+    size_t got = 0;
+    while (got < req->content_len) {
+        int n = httpd_req_recv(req, b + got, req->content_len - got);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (n <= 0) {
+            free(b);
+            return NULL;
+        }
+        got += n;
+    }
+    b[got] = '\0';
+    return b;
+}
+
+static void mask(const char *key, char *out, size_t cap)
+{
+    size_t n = strlen(key);
+    if (!n) out[0] = '\0';
+    else if (n <= 8) snprintf(out, cap, "••••");
+    else snprintf(out, cap, "%.4s…%s", key, key + n - 4);
+}
+
+static esp_err_t h_page(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    return httpd_resp_send(req, PAGE, sizeof(PAGE) - 1);
+}
+
+static esp_err_t h_get_config(httpd_req_t *req)
+{
+    llm_cfg_t *c = heap_caps_malloc(sizeof(*c), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!c) return httpd_resp_send_500(req);
+    llm_cfg_load(c);
+    cJSON *o = cJSON_CreateObject();
+    for (int i = 0; LLM_FIELDS[i]; i++) {
+        const char *f = LLM_FIELDS[i];
+        if (strstr(f, "key")) {
+            char m[24];
+            mask(llm_cfg_get_str(c, f), m, sizeof(m));
+            cJSON_AddStringToObject(o, f, m);
+        } else if (!strcmp(f, "tts_rate")) {
+            cJSON_AddNumberToObject(o, f, c->tts_rate);
+        } else if (!strcmp(f, "max_tokens")) {
+            cJSON_AddNumberToObject(o, f, c->max_tokens);
+        } else if (!strcmp(f, "history")) {
+            cJSON_AddNumberToObject(o, f, c->history);
+        } else {
+            cJSON_AddStringToObject(o, f, llm_cfg_get_str(c, f));
+        }
+    }
+    char host[DOU_HOST_MAX + 1];
+    aicw_host_get(host);
+    cJSON_AddStringToObject(o, "mode", host);
+    cJSON_AddNumberToObject(o, "free_psram", heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    free(c);
+    return send_json(req, o);
+}
+
+static esp_err_t h_set_config(httpd_req_t *req)
+{
+    char *b = read_body(req);
+    cJSON *in = b ? cJSON_Parse(b) : NULL;
+    free(b);
+    cJSON *o = cJSON_CreateObject();
+    if (!in) {
+        cJSON_AddBoolToObject(o, "ok", false);
+        cJSON_AddStringToObject(o, "error", "bad json");
+        return send_json(req, o);
+    }
+    bool ok = true;
+    for (int i = 0; LLM_FIELDS[i]; i++) {
+        cJSON *v = cJSON_GetObjectItem(in, LLM_FIELDS[i]);
+        char num[16];
+        const char *s = NULL;
+        if (cJSON_IsString(v)) s = v->valuestring;
+        else if (cJSON_IsNumber(v)) {
+            snprintf(num, sizeof(num), "%d", (int)v->valuedouble);
+            s = num;
+        }
+        if (!s) continue;
+        if (strstr(LLM_FIELDS[i], "key") && !s[0]) continue;   /* empty key box = keep */
+        if (!llm_cfg_set(LLM_FIELDS[i], s)) {
+            ok = false;
+            cJSON_AddStringToObject(o, "error", LLM_FIELDS[i]);
+        }
+    }
+    cJSON *mode = cJSON_GetObjectItem(in, "mode");
+    if (cJSON_IsString(mode)) {
+        char host[DOU_HOST_MAX + 1];
+        aicw_host_get(host);
+        bool want = !strcmp(mode->valuestring, "llm"), is = !strcmp(host, "llm");
+        if (want != is) {
+            /* Turning LLM off falls back to the build's default bridge (or none). */
+            aicw_host_set(want ? "llm" : "");
+        }
+    }
+    cJSON_Delete(in);
+    dou_hatch_config_changed();
+    cJSON_AddBoolToObject(o, "ok", ok);
+    return send_json(req, o);
+}
+
+/* Chat calls run TLS, which needs a deep stack: they go to one worker whose
+ * stack is in PSRAM, so the HTTP server's own task stays small in internal RAM. */
+typedef struct {
+    const char *text;
+    char *reply;
+    char *err;
+    esp_err_t ret;
+} chat_job_t;
+
+static QueueHandle_t s_chat_q;
+static SemaphoreHandle_t s_chat_done;
+
+static void chat_worker(void *arg)
+{
+    (void)arg;
+    chat_job_t *j;
+    for (;;) {
+        if (xQueueReceive(s_chat_q, &j, portMAX_DELAY) != pdTRUE) continue;
+        j->ret = llm_chat(j->text, j->reply, REPLY_MAX, j->err, 160);
+        xSemaphoreGive(s_chat_done);
+    }
+}
+
+static esp_err_t h_chat(httpd_req_t *req)
+{
+    char *b = read_body(req);
+    cJSON *in = b ? cJSON_Parse(b) : NULL;
+    free(b);
+    const char *text = cJSON_GetStringValue(cJSON_GetObjectItem(in, "text"));
+    cJSON *o = cJSON_CreateObject();
+    char *reply = heap_caps_malloc(REPLY_MAX, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    char err[160];
+    if (!reply) {
+        cJSON_AddStringToObject(o, "error", "out of memory");
+    } else if (!llm_cfg_ready()) {
+        cJSON_AddStringToObject(o, "error", "Chưa nhập API key / model");
+    } else {
+        chat_job_t job = { text, reply, err, ESP_FAIL }, *jp = &job;
+        err[0] = '\0';
+        xQueueSend(s_chat_q, &jp, portMAX_DELAY);
+        xSemaphoreTake(s_chat_done, portMAX_DELAY);   /* one request at a time: httpd is single-threaded */
+        if (job.ret == ESP_OK) cJSON_AddStringToObject(o, "reply", reply);
+        else cJSON_AddStringToObject(o, "error", err[0] ? err : "lỗi");
+    }
+    free(reply);
+    cJSON_Delete(in);
+    return send_json(req, o);
+}
+
+static esp_err_t h_reset(httpd_req_t *req)
+{
+    llm_history_clear();
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddBoolToObject(o, "ok", true);
+    return send_json(req, o);
+}
+
+static void find_ip(void)
+{
+    esp_netif_t *n = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_ip_info_t ip;
+    if (n && esp_netif_get_ip_info(n, &ip) == ESP_OK && ip.ip.addr) {
+        snprintf(s_url, sizeof(s_url), "http://" IPSTR "/", IP2STR(&ip.ip));
+    } else {
+        s_url[0] = '\0';
+    }
+}
+
+void llm_web_start(void)
+{
+    if (s_srv) {
+        find_ip();   /* the address can change after a Wi-Fi switch */
+        return;
+    }
+    if (!s_chat_q) {
+        s_chat_q = xQueueCreate(1, sizeof(chat_job_t *));
+        s_chat_done = xSemaphoreCreateBinary();
+        if (!s_chat_q || !s_chat_done ||
+            xTaskCreatePinnedToCoreWithCaps(chat_worker, "llm_webchat", 16 * 1024, NULL, 4, NULL, 1,
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            ESP_LOGE(TAG, "chat worker failed");
+            return;
+        }
+    }
+    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.stack_size = 6 * 1024;
+    cfg.max_open_sockets = 3;     /* LWIP_MAX_SOCKETS is 16 and the voice link needs some */
+    cfg.lru_purge_enable = true;
+    cfg.recv_wait_timeout = 10;
+    cfg.send_wait_timeout = 10;
+    if (httpd_start(&s_srv, &cfg) != ESP_OK) {
+        ESP_LOGE(TAG, "httpd_start failed");
+        s_srv = NULL;
+        return;
+    }
+    static const httpd_uri_t uris[] = {
+        { .uri = "/", .method = HTTP_GET, .handler = h_page },
+        { .uri = "/api/config", .method = HTTP_GET, .handler = h_get_config },
+        { .uri = "/api/config", .method = HTTP_POST, .handler = h_set_config },
+        { .uri = "/api/chat", .method = HTTP_POST, .handler = h_chat },
+        { .uri = "/api/reset", .method = HTTP_POST, .handler = h_reset },
+    };
+    for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) httpd_register_uri_handler(s_srv, &uris[i]);
+    find_ip();
+    ESP_LOGI(TAG, "web page at %s", s_url[0] ? s_url : "(no ip yet)");
+}
+
+bool llm_web_running(void) { return s_srv != NULL; }
+const char *llm_web_url(void) { return s_url; }
