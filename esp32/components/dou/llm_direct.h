@@ -49,6 +49,9 @@ typedef struct {
     char tz[40];                   /* POSIX time zone for the clock in the prompt */
     int max_tokens;
     int history;                   /* messages kept (user + assistant) */
+    /* Telegram bot (ESP-Claw style IM channel), polled straight from the gadget. */
+    char tg_token[64];             /* from @BotFather; "" = off */
+    char tg_allow[128];            /* chat ids allowed, comma separated; "" = first one to write pairs */
 } llm_cfg_t;
 
 /* Fields settable by name (web page and >llm_<field>=). */
@@ -75,6 +78,17 @@ void llm_history_clear(void);
 void llm_time_start(void);
 /* Copies the shared history as a JSON array [{"user":bool,"text":"..."}]; caller frees. */
 char *llm_history_json(void);
+
+/* Telegram bot: starts its task once; it idles until a token is set. */
+void llm_telegram_start(void);
+const char *llm_telegram_status(void);   /* "off", "ok @name", "error: ..." */
+
+/* Setup hotspot "Dou-Setup-XXXX" (open, 192.168.4.1) with a captive page,
+ * for first setup without a cable or app. */
+void llm_portal_start(void);
+void llm_portal_stop(void);
+bool llm_portal_active(void);
+const char *llm_portal_ssid(void);
 
 /* Device web page: config + chat. Safe to call repeatedly; starts once. */
 void llm_web_start(void);

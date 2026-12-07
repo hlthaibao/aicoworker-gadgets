@@ -14,8 +14,45 @@ chính thiết bị phát ra, rồi chat bằng chữ trên trình duyệt hoặ
     ▼
  Dou nói câu trả lời, phụ đề chạy theo
 
- Điện thoại / laptop cùng Wi-Fi ──▶ http://<ip-của-stick>/   (nhập API + chat)
+ Telegram (từ bất cứ đâu) ◀──long-poll HTTPS──  StickS3        (chat bằng chữ)
+ Trình duyệt cùng Wi-Fi ──▶ http://<ip-của-stick>/               (cài đặt + chat)
 ```
+
+**Khi chạy, stick tự đi thẳng tới API qua Wi-Fi**, không qua máy tính hay điện
+thoại nào. Telegram cũng do chính stick gọi đi (chỉ kết nối ra ngoài, không cần
+mở cổng hay webhook).
+
+## Cài đặt lần đầu không cần cáp, máy tính hay app
+
+StickS3 không có bàn phím, nên vẫn cần **một lần** gõ tên Wi-Fi và API key từ
+bất kỳ thiết bị nào có trình duyệt (điện thoại của bạn, của bạn bè, máy tính bảng):
+
+1. Bật Dou. Khi chưa có Wi-Fi (hoặc 30 giây không vào được mạng), Dou tự phát
+   Wi-Fi **`Dou-Setup-XXXX`** (không mật khẩu). Tên này hiện ở dòng trạng thái
+   trong Settings của Dou.
+2. Kết nối vào `Dou-Setup-XXXX`. Trang cài đặt thường tự bật lên; nếu không, mở
+   `http://192.168.4.1/`.
+3. Tab **📶 Wi-Fi**: chọn mạng nhà, nhập mật khẩu, bấm **Kết nối**.
+4. Tab **⚙️ API**: chọn mẫu (ví dụ Gemini), dán API key; mục **Telegram**: dán bot
+   token nếu muốn. Bấm **Lưu**.
+5. Khoảng 90 giây sau khi Dou vào được Wi-Fi nhà, điểm phát `Dou-Setup` tự tắt.
+   Từ đó Dou tự chạy, không cần thiết bị nào khác.
+
+Đổi sang mạng Wi-Fi khác (mang Dou đi chỗ khác): Dou không vào được mạng cũ thì
+sau 30 giây lại tự phát `Dou-Setup`.
+
+## Chat qua Telegram
+
+1. Trong Telegram, nhắn **@BotFather** → `/newbot` → đặt tên → nhận **token**.
+2. Dán token vào mục Telegram trên trang web của Dou (hoặc `stick.py telegram`).
+3. Nhắn một tin bất kỳ cho bot. **Người nhắn đầu tiên trở thành chủ**: chat id được
+   lưu vào `tg_allow`, người khác nhắn sẽ bị từ chối. Muốn thêm người, ghi thêm chat
+   id (cách nhau dấu phẩy); gửi `/id` cho bot để biết chat id.
+4. Lệnh: `/start`, `/status` (model, địa chỉ trang web), `/reset` (quên cuộc trò
+   chuyện), `/id`.
+
+Telegram, trang web và nút bấm dùng **chung một trí nhớ hội thoại**. Tin nhắn cũ
+hơn 15 phút (lúc Dou tắt) sẽ được bỏ qua. Hiện bot chỉ đọc tin nhắn chữ.
 
 Chế độ bridge cũ (`aicw_host=ip:port` hoặc `relay:<hostId>`) vẫn dùng được. Đổi
 qua lại bằng `>aicw_host=llm` / `>aicw_host=<bridge>` hoặc ô tích trên trang web.
@@ -78,6 +115,8 @@ Lệnh gốc (gửi dòng bắt đầu bằng `>`): `>llm_<trường>=<giá tr�
 | `tts_fmt` | Định dạng xin TTS trả: `pcm`, `mp3`, `wav` (đều giải mã được) | `pcm` |
 | `tz` | Múi giờ POSIX, để Dou biết giờ hiện tại | `<+07>-7` (Việt Nam) |
 | `max_tokens`, `history` | Độ dài câu trả lời, số tin nhắn nhớ | `300`, `12` |
+| `tg_token` | Token bot Telegram (`""` = tắt) | |
+| `tg_allow` | Chat id được phép, cách nhau dấu phẩy (`""` = ghép đôi người đầu tiên) | |
 
 ## Ví dụ cấu hình
 
@@ -128,7 +167,9 @@ thêm thời gian vào system prompt mỗi lượt.
 | File | Nội dung |
 |---|---|
 | `esp32/components/dou/llm_direct.c/.h` | Client STT, chat (OpenAI + Anthropic), TTS (stream PCM, đổi tần số về 16 kHz), cấu hình NVS `llm`, lịch sử hội thoại |
-| `esp32/components/dou/llm_web.c` | Web server trên thiết bị: trang cấu hình + chat, `/api/config`, `/api/chat`, `/api/reset` |
+| `esp32/components/dou/llm_web.c` | Web server trên thiết bị: chat, API, Wi-Fi, Telegram; `/api/config`, `/api/chat`, `/api/wifi`, `/api/history`, `/api/reset` |
+| `esp32/components/dou/llm_telegram.c` | Bot Telegram: long-poll `getUpdates`, ghép đôi chủ, lệnh `/start /status /reset /id` |
+| `esp32/components/dou/llm_portal.c` | Điểm phát `Dou-Setup-XXXX` + DNS captive portal, tự bật khi mất mạng, tự tắt khi có mạng |
 | `esp32/components/dou/llm_session.inc` | Gắn vào phiên giọng nói: gom mic, worker STT → chat → TTS, đẩy sự kiện cho Dou |
 | `esp32/components/dou/aicw_chat_session.c` | 3 hook nhỏ (`#if CONFIG_DOU_LLM_DIRECT`), không đổi đường bridge |
 | `esp32/components/dou/Kconfig`, `CMakeLists.txt` | Tuỳ chọn `DOU_LLM_DIRECT`, thêm `esp_http_server` |
@@ -138,6 +179,10 @@ thêm thời gian vào system prompt mỗi lượt.
 
 ## Lưu ý
 
+- **Điểm phát `Dou-Setup` không có mật khẩu** và chỉ bật khi Dou chưa có mạng; trong
+  lúc đó ai ở gần cũng vào được trang cài đặt. Cài xong thì nó tự tắt.
+- **Telegram:** ai biết tên bot sớm hơn bạn có thể thành chủ, nên hãy nhắn cho bot
+  ngay sau khi dán token (hoặc điền sẵn chat id vào `tg_allow`).
 - **Bảo mật:** trang web không có mật khẩu. Ai cùng mạng Wi-Fi cũng có thể chat
   và đổi cấu hình (nhưng không đọc được key). Đừng để thiết bị trên Wi-Fi công cộng.
   Trang web khác (mở trên điện thoại) không thể ngầm gửi lệnh tới stick: mọi lệnh
@@ -149,6 +194,6 @@ thêm thời gian vào system prompt mỗi lượt.
 - **Độ trễ:** mỗi lượt nói gọi 3 API nối tiếp (STT → chat → TTS), thường 3–8 giây
   tuỳ nhà cung cấp. Dou hiện mặt "đang nghĩ" trong lúc chờ. Bấm nút lần nữa để ngắt.
 - Một lần giữ nút ghi tối đa 30 giây.
-- Phần "Chat Coding" của ESP-Claw (Lua, MCP, Telegram, bộ nhớ dài hạn) **chưa**
+- Phần "Chat Coding" của ESP-Claw (Lua, MCP, bộ nhớ dài hạn) **chưa**
   được đưa sang: hai dự án dùng ESP-IDF khác bản (6.0 và 5.5) và kiến trúc khác hẳn.
   Bản này lấy cách ESP-Claw gọi LLM và cấu hình qua web, đặt vào firmware Dou.

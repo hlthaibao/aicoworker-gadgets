@@ -23,6 +23,7 @@
 
 #include "dou_chat.h"
 #include "dou_settings.h"
+#include "dou_wifi.h"
 #include "llm_direct.h"
 
 static const char *TAG = "llm_web";
@@ -55,7 +56,7 @@ static const char PAGE[] =
 ".e{align-self:center;color:#ff8a8a;font-size:13px}#st{color:var(--mut);font-size:13px;margin-top:8px}"
 "</style></head><body>"
 "<header><div class=dou>@@</div><div><h1>Dou · LLM Direct</h1><small id=info>…</small></div></header><main>"
-"<nav><button class=p onclick=tab(0)>💬 Chat</button><button onclick=tab(1)>⚙️ API</button></nav>"
+"<nav><button class=p onclick=tab(0)>💬 Chat</button><button onclick=tab(1)>⚙️ API</button><button onclick=tab(2)>📶 Wi-Fi</button></nav>"
 "<section class=on id=t0><div id=log></div>"
 "<div class=row style='margin-top:10px'><input id=q placeholder='Nhắn cho Dou…' onkeydown=\"if(event.key=='Enter')send()\">"
 "<button class=p style='flex:0 0 auto' onclick=send()>Gửi</button></div>"
@@ -84,10 +85,23 @@ static const char PAGE[] =
 "<div><label>Số tin nhắn nhớ</label><input id=history type=number></div></div>"
 "<label>Múi giờ (POSIX)</label><input id=tz placeholder='<+07>-7'>"
 "<label><input type=checkbox id=mode style='width:auto'> Dùng LLM Direct cho nút bấm (aicw_host=llm)</label></details>"
+"<details open><summary>Telegram</summary>"
+"<small>Tạo bot với @BotFather, dán token. Người đầu tiên nhắn cho bot sẽ thành chủ.</small>"
+"<label>Bot token <small id=tg_tokenhint></small></label><input id=tg_token type=password autocomplete=off placeholder='123456:ABC…'>"
+"<label>Chat id được phép (cách nhau dấu phẩy; trống = ghép đôi người đầu tiên)</label><input id=tg_allow>"
+"<div id=tgst style='color:var(--mut);font-size:13px;margin-top:6px'></div></details>"
 "<div class=row style='margin-top:14px'><button class=p onclick=save()>Lưu</button><button onclick=test()>Thử</button></div>"
-"<div id=st></div></section></main><script>"
-"const F=['prov','url','model','sys','lang','stt_url','stt_model','tts_url','tts_model','tts_voice','tts_rate','tts_fmt','max_tokens','history','tz'];"
-"const K=['key','stt_key','tts_key'];"
+"<div id=st></div></section>"
+"<section id=t2><div id=wst style='margin-bottom:8px'>…</div>"
+"<label>Mạng Wi-Fi</label><select id=wnets onchange=\"$('wssid').value=this.value\"><option value=''>— đang quét —</option></select>"
+"<label>Tên Wi-Fi (SSID)</label><input id=wssid>"
+"<label>Mật khẩu</label><input id=wpass type=password autocomplete=off>"
+"<div class=row style='margin-top:14px'><button class=p onclick=wsave()>Kết nối</button><button onclick=wload()>Quét lại</button></div>"
+"<small style='display:block;margin-top:10px'>Sau khi Dou vào được Wi-Fi nhà, điểm phát Dou-Setup tự tắt sau ~90 giây. "
+"Mở lại trang bằng địa chỉ mới hiện trong Settings của Dou hoặc nhắn /status cho bot Telegram.</small></section>"
+"</main><script>"
+"const F=['prov','url','model','sys','lang','stt_url','stt_model','tts_url','tts_model','tts_voice','tts_rate','tts_fmt','max_tokens','history','tz','tg_allow'];"
+"const K=['key','stt_key','tts_key','tg_token'];"
 "const P={"
 "'Gemini (chat + nghe + nói)':['openai','https://generativelanguage.googleapis.com/v1beta/openai','gemini-3.8-flash',{stt_url:'',stt_model:'gemini-3.8-flash',tts_url:'',tts_model:'gemini-3.8-flash-tts',tts_voice:'Kore'}],"
 "'OpenAI':['openai','https://api.openai.com/v1','gpt-4o-mini',{stt_url:'',stt_model:'whisper-1',tts_url:'',tts_model:'gpt-4o-mini-tts',tts_voice:'alloy',tts_fmt:'pcm'}],"
@@ -99,14 +113,14 @@ static const char PAGE[] =
 "'Ollama (LAN)':['openai','http://192.168.1.10:11434/v1','qwen2.5:3b']};"
 "const $=i=>document.getElementById(i);const H={'Content-Type':'application/json'};"
 "for(const n in P){const o=document.createElement('option');o.textContent=n;$('preset').append(o)}"
-"function tab(i){document.querySelectorAll('section').forEach((s,j)=>s.classList.toggle('on',i==j));"
+"function tab(i){if(i==2)wload();document.querySelectorAll('section').forEach((s,j)=>s.classList.toggle('on',i==j));"
 "document.querySelectorAll('nav button').forEach((b,j)=>b.classList.toggle('p',i==j))}"
 "function pre(){const p=P[$('preset').value];if(!p)return;$('prov').value=p[0];$('url').value=p[1];$('model').value=p[2];"
 "if(p[3])for(const k in p[3])$(k).value=p[3][k];$('st').textContent='Nhớ dán API key của nhà cung cấp này rồi bấm Lưu'}"
 "async function load(){const r=await fetch('/api/config');const c=await r.json();"
 "F.forEach(f=>{if(c[f]!==undefined)$(f).value=c[f]});"
 "K.forEach(k=>$(k+'hint').textContent=c[k]?'(đang có: '+c[k]+')':'(chưa có)');"
-"$('mode').checked=c.mode=='llm';"
+"$('mode').checked=c.mode=='llm';$('tgst').textContent='Trạng thái bot: '+(c.tg_status||'off');"
 "$('info').textContent=(c.mode=='llm'?'Nút bấm → LLM':'Nút bấm → bridge '+(c.mode||'?'))+' · '+c.model}"
 "async function save(){const b={};F.forEach(f=>b[f]=$(f).value);K.forEach(k=>{if($(k).value)b[k]=$(k).value});"
 "b.mode=$('mode').checked?'llm':'';$('st').textContent='Đang lưu…';"
@@ -119,9 +133,18 @@ static const char PAGE[] =
 "catch(e){return{error:''+e}}}"
 "async function send(){const t=$('q').value.trim();if(!t)return;$('q').value='';add(t,'u');const w=add('…','a');"
 "const j=await ask(t);if(j.reply)w.textContent=j.reply;else{w.remove();add(j.error||'lỗi','e')}}"
+"async function wload(){const w=await (await fetch('/api/wifi')).json();"
+"$('wst').textContent=w.state=='connected'?'Đã kết nối '+w.ssid+' · IP '+w.ip+(w.hotspot?' · điểm phát Dou-Setup sắp tắt':''):"
+"'Chưa vào mạng: '+({no_network:'chưa lưu mạng nào',connecting:'đang kết nối',failed:'không vào được (sai mật khẩu?)',not_nearby:'không thấy mạng đã lưu',off:'Wi-Fi đang tắt'}[w.state]||w.state)+(w.detail?' ('+w.detail+')':'')+(w.hotspot?' · đang phát Dou-Setup':'');"
+"const s=$('wnets');s.innerHTML='<option value=\\'\\'>— chọn mạng —</option>';"
+"w.nets.forEach(n=>{const o=document.createElement('option');o.value=n.ssid;o.textContent=n.ssid+' ('+n.rssi+' dBm'+(n.secure?', 🔒':'')+')';s.append(o)})}"
+"async function wsave(){$('wst').textContent='Đang kết nối…';const r=await fetch('/api/wifi',{method:'POST',headers:H,"
+"body:JSON.stringify({ssid:$('wssid').value,password:$('wpass').value})});const j=await r.json();"
+"$('wst').textContent=j.ok?'Đã lưu, Dou đang vào mạng…':'Lỗi: '+j.error;$('wpass').value='';setTimeout(wload,8000)}"
 "async function reset(){await fetch('/api/reset',{method:'POST',headers:H,body:'{}'});$('log').innerHTML=''}"
 "fetch('/api/history').then(r=>r.json()).then(h=>h.forEach(m=>add(m.text,m.user?'u':'a')));"
-"load().then(()=>{fetch('/api/config').then(r=>r.json()).then(c=>{if(!c.key&&c.url.indexOf('://192.')<0)tab(1)})});"
+"load().then(async()=>{const w=await (await fetch('/api/wifi')).json();if(w.state!='connected'){tab(2);return}"
+"const c=await (await fetch('/api/config')).json();if(!c.key&&c.url.indexOf('://192.')<0)tab(1)});"
 "</script></body></html>";
 
 static esp_err_t send_json(httpd_req_t *req, cJSON *o)
@@ -212,7 +235,7 @@ static esp_err_t h_get_config(httpd_req_t *req)
     cJSON *o = cJSON_CreateObject();
     for (int i = 0; LLM_FIELDS[i]; i++) {
         const char *f = LLM_FIELDS[i];
-        if (strstr(f, "key")) {
+        if (strstr(f, "key") || strstr(f, "token")) {
             char m[24];
             mask(llm_cfg_get_str(c, f), m, sizeof(m));
             cJSON_AddStringToObject(o, f, m);
@@ -230,6 +253,7 @@ static esp_err_t h_get_config(httpd_req_t *req)
     aicw_host_get(host);
     cJSON_AddStringToObject(o, "mode", host);
     cJSON_AddNumberToObject(o, "free_psram", heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    cJSON_AddStringToObject(o, "tg_status", llm_telegram_status());
     free(c);
     return send_json(req, o);
 }
@@ -273,7 +297,7 @@ static esp_err_t h_set_config(httpd_req_t *req)
             s = num;
         }
         if (!s) continue;
-        if (strstr(LLM_FIELDS[i], "key") && !s[0]) continue;   /* empty key box = keep */
+        if ((strstr(LLM_FIELDS[i], "key") || strstr(LLM_FIELDS[i], "token")) && !s[0]) continue;   /* empty = keep */
         if (!llm_cfg_set(LLM_FIELDS[i], s)) {
             ok = false;
             cJSON_AddStringToObject(o, "error", LLM_FIELDS[i]);
@@ -355,6 +379,71 @@ static esp_err_t h_history(httpd_req_t *req)
     return e;
 }
 
+/* Wi-Fi: status, nearby networks (a scan is started on each GET), and saving one. */
+static esp_err_t h_wifi_get(httpd_req_t *req)
+{
+    if (!host_ok(req)) return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "forbidden");
+    dou_wifi_status_t st;
+    dou_wifi_status(&st);
+    cJSON *o = cJSON_CreateObject();
+    static const char *names[] = { "off", "no_network", "connecting", "connected", "failed", "not_nearby" };
+    cJSON_AddStringToObject(o, "state", (unsigned)st.state < 6 ? names[st.state] : "?");
+    cJSON_AddStringToObject(o, "ssid", st.ssid);
+    cJSON_AddStringToObject(o, "ip", st.ip);
+    cJSON_AddStringToObject(o, "detail", st.detail);
+    cJSON_AddBoolToObject(o, "hotspot", llm_portal_active());
+    if (!dou_wifi_scanning()) dou_wifi_scan();
+    dou_wifi_ap_t *aps = heap_caps_malloc(sizeof(dou_wifi_ap_t) * 20, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    cJSON *list = cJSON_AddArrayToObject(o, "nets");
+    if (aps) {
+        uint32_t gen;
+        int n = dou_wifi_scan_results(aps, 20, &gen);
+        for (int i = 0; i < n; i++) {
+            if (!aps[i].ssid[0]) continue;
+            cJSON *a = cJSON_CreateObject();
+            cJSON_AddStringToObject(a, "ssid", aps[i].ssid);
+            cJSON_AddNumberToObject(a, "rssi", aps[i].rssi);
+            cJSON_AddBoolToObject(a, "secure", aps[i].secure);
+            cJSON_AddItemToArray(list, a);
+        }
+        free(aps);
+    }
+    return send_json(req, o);
+}
+
+static esp_err_t h_wifi_set(httpd_req_t *req)
+{
+    char *b = read_body(req);
+    cJSON *in = b ? cJSON_Parse(b) : NULL;
+    free(b);
+    const char *ssid = cJSON_GetStringValue(cJSON_GetObjectItem(in, "ssid"));
+    const char *pass = cJSON_GetStringValue(cJSON_GetObjectItem(in, "password"));
+    cJSON *o = cJSON_CreateObject();
+    size_t sl = ssid ? strlen(ssid) : 0, pl = pass ? strlen(pass) : 0;
+    if (!sl || sl > DOU_SSID_MAX || pl > DOU_PASS_MAX || (pl && pl < 8)) {
+        cJSON_AddBoolToObject(o, "ok", false);
+        cJSON_AddStringToObject(o, "error", !sl || sl > DOU_SSID_MAX ? "Tên Wi-Fi không hợp lệ" : "Mật khẩu phải từ 8 ký tự");
+    } else {
+        ESP_LOGI(TAG, "joining Wi-Fi \"%s\" (from the web page)", ssid);
+        dou_settings_set_wifi_on(true);
+        dou_settings_set_wifi(ssid, pass ? pass : "");
+        dou_wifi_apply();
+        cJSON_AddBoolToObject(o, "ok", true);
+    }
+    cJSON_Delete(in);
+    return send_json(req, o);
+}
+
+/* Phones probe odd URLs (/generate_204, /hotspot-detect.html...) to detect a
+ * captive portal: send them all to the setup page. */
+static esp_err_t h_404(httpd_req_t *req, httpd_err_code_t err)
+{
+    (void)err;
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", llm_portal_active() ? "http://192.168.4.1/" : "/");
+    return httpd_resp_send(req, NULL, 0);
+}
+
 static esp_err_t h_reset(httpd_req_t *req)
 {
     if (!same_origin(req)) return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "forbidden");
@@ -370,6 +459,8 @@ static void find_ip(void)
     esp_netif_ip_info_t ip;
     if (n && esp_netif_get_ip_info(n, &ip) == ESP_OK && ip.ip.addr) {
         snprintf(s_url, sizeof(s_url), "http://" IPSTR "/", IP2STR(&ip.ip));
+    } else if (llm_portal_active()) {
+        strlcpy(s_url, "http://192.168.4.1/", sizeof(s_url));
     } else {
         s_url[0] = '\0';
     }
@@ -396,6 +487,7 @@ void llm_web_start(void)
     cfg.stack_size = 6 * 1024;
     cfg.max_open_sockets = 3;     /* LWIP_MAX_SOCKETS is 16 and the voice link needs some */
     cfg.lru_purge_enable = true;
+    cfg.max_uri_handlers = 12;
     cfg.recv_wait_timeout = 10;
     cfg.send_wait_timeout = 10;
     if (httpd_start(&s_srv, &cfg) != ESP_OK) {
@@ -410,8 +502,11 @@ void llm_web_start(void)
         { .uri = "/api/chat", .method = HTTP_POST, .handler = h_chat },
         { .uri = "/api/reset", .method = HTTP_POST, .handler = h_reset },
         { .uri = "/api/history", .method = HTTP_GET, .handler = h_history },
+        { .uri = "/api/wifi", .method = HTTP_GET, .handler = h_wifi_get },
+        { .uri = "/api/wifi", .method = HTTP_POST, .handler = h_wifi_set },
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) httpd_register_uri_handler(s_srv, &uris[i]);
+    httpd_register_err_handler(s_srv, HTTPD_404_NOT_FOUND, h_404);
     find_ip();
     ESP_LOGI(TAG, "web page at %s", s_url[0] ? s_url : "(no ip yet)");
 }

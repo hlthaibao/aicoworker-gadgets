@@ -73,7 +73,7 @@ if(CONFIG_DOU_ENABLED)
         if(CONFIG_DOU_AICW_BRIDGE)
             list(APPEND srcs "dou_chat.c" "dou_account_api.c" "aicw_chat_session.c" "aicw_tweetnacl.c" "dou_options_json.c")
             if(CONFIG_DOU_LLM_DIRECT)
-                list(APPEND srcs "llm_direct.c" "llm_web.c")   # straight to an LLM API + web page
+                list(APPEND srcs "llm_direct.c" "llm_web.c" "llm_telegram.c" "llm_portal.c")   # LLM API, web page, Telegram, setup hotspot
             endif()
         else()
             list(APPEND srcs "dou_chat.c" "dou_account_api.c" "dou_chat_session.cpp" "dou_options_json.c")

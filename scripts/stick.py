@@ -9,6 +9,7 @@
   stick.py llm status             -> @llm_status (also prints the web page address)
   stick.py llm set <field> <val>  -> >llm_<field>=<val>  (model, url, prov, stt_model, tts_model...)
   stick.py chat <text>            -> one typed chat turn, prints Dou's reply
+  stick.py telegram               -> asks the bot token (hidden); the first person to message the bot owns it
 """
 import getpass, glob, sys, time
 import serial
@@ -64,6 +65,10 @@ elif a[0] == "llm":
         r = talk(cmds, 8, ["@aicw_host"])
         print("\n".join(lines(r, ["@llm", "@aicw_host"])) or "NO REPLY")
         print("\n".join(lines(talk([">llm_status"], 6, ["@llm_status"]), ["@llm_status"])))
+elif a[0] == "telegram":
+    tok = getpass.getpass("Telegram bot token tu @BotFather (an): ").strip()
+    print("\n".join(lines(talk([f">llm_tg_token={tok}"], 6, ["@llm "]), ["@llm"])) or "NO REPLY")
+    print("Nhan mot tin bat ky cho bot: nguoi nhan dau tien se thanh chu cua Dou.")
 elif a[0] == "chat":
     r = talk([">chat=" + " ".join(a[1:])], 60, ['"type":"done"'])
     print("\n".join(lines(r, ["@chat"])) or "NO REPLY")

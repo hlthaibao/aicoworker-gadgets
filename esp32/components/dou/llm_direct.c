@@ -40,7 +40,7 @@ const char *const LLM_FIELDS[] = {
     "prov", "url", "key", "model", "sys", "lang",
     "stt_url", "stt_key", "stt_model",
     "tts_url", "tts_key", "tts_model", "tts_voice", "tts_rate", "tts_fmt",
-    "max_tokens", "history", "tz", NULL,
+    "max_tokens", "history", "tz", "tg_token", "tg_allow", NULL,
 };
 
 #define DEFAULT_SYS                                                                     \
@@ -94,7 +94,7 @@ static char *field_buf(llm_cfg_t *c, const char *f, size_t *cap, int **ival)
     }
     S(prov) S(url) S(key) S(model) S(sys) S(lang)
     S(stt_url) S(stt_key) S(stt_model)
-    S(tts_url) S(tts_key) S(tts_model) S(tts_voice) S(tts_fmt) S(tz)
+    S(tts_url) S(tts_key) S(tts_model) S(tts_voice) S(tts_fmt) S(tz) S(tg_token) S(tg_allow)
 #undef S
     if (!strcmp(f, "tts_rate")) *ival = &c->tts_rate;
     else if (!strcmp(f, "max_tokens")) *ival = &c->max_tokens;

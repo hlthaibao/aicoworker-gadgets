@@ -261,11 +261,48 @@ static bool llm_handle_cmd(cmd_t *c)
     return true;
 }
 
+#define PORTAL_AFTER_US (30 * 1000000LL)   /* offline this long: open the setup hotspot */
+#define PORTAL_LINGER_US (90 * 1000000LL)  /* online this long: close it */
+
+/* The setup hotspot: up while the gadget can't reach a network, down once it can. */
+static void llm_portal_tick(void)
+{
+    static int64_t changed;       /* when connectivity last flipped */
+    static bool was_up;
+    static bool shown;
+    bool up = dou_wifi_connected();
+    int64_t t = now_us();
+    if (up != was_up || !changed) {
+        was_up = up;
+        changed = t;
+    }
+    if (!up) {
+        dou_wifi_status_t ws;
+        dou_wifi_status(&ws);
+        bool nothing_saved = ws.state == DOU_WIFI_NO_NETWORK || ws.state == DOU_WIFI_OFF;
+        if (!llm_portal_active() && (nothing_saved || t - changed >= PORTAL_AFTER_US)) {
+            llm_portal_start();
+            shown = false;
+        }
+        if (llm_portal_active() && !shown) {
+            char d[48];
+            snprintf(d, sizeof(d), "Wi-Fi %s > 192.168.4.1", llm_portal_ssid());
+            dou_hatch_report(DOU_HATCH_OFFLINE, d);
+            shown = true;
+        }
+    } else if (llm_portal_active() && t - changed >= PORTAL_LINGER_US) {
+        llm_portal_stop();
+        s_llm_url_shown = false;   /* show the home-network address again */
+    }
+}
+
 /* Runs every session loop. Returns true when the LLM mode owns this pass. */
 static bool llm_tick(void)
 {
     static int64_t next_web;
-    if (dou_wifi_connected()) {
+    llm_portal_tick();
+    llm_telegram_start();   /* idles until a bot token is set */
+    if (dou_wifi_connected() || llm_portal_active()) {
         if (now_us() >= next_web) {
             next_web = now_us() + 3000000LL;
             llm_web_start();   /* in bridge mode too, so the page can switch modes */
